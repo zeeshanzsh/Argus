@@ -1,0 +1,106 @@
+# Self-contained test harness -- NOT part of the Argus product.
+#
+# Spins up a throwaway Tyk Gateway + Tyk Pump + Postgres + Redis + a demo
+# API, so you can try Argus end to end without having a real Tyk
+# deployment on hand. A real customer already has all of this; this
+# compose file exists purely so Argus has something to point at while
+# evaluating it. See examples/README.md.
+
+services:
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: argus-example-postgres
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: tyk_analytics
+      POSTGRES_USER: tyk
+      POSTGRES_PASSWORD: tyk
+
+    ports:
+      # Published to the host so a separately-running Argus (its own
+      # compose project, its own network) can reach it -- models a real
+      # customer's "somewhere reachable" Postgres rather than assuming
+      # shared Docker networking.
+      - "5433:5432"
+
+    volumes:
+      - argus_example_postgres_data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+
+    networks:
+      - argus-example-network
+
+
+  redis:
+    image: redis:8-alpine
+    container_name: argus-example-redis
+    restart: unless-stopped
+
+    # Tyk Gateway/Pump's own Redis -- unrelated to and never shared with
+    # Argus's own Redis (argus-redis, in the root docker-compose.yml).
+
+    networks:
+      - argus-example-network
+
+
+  tyk-gateway:
+    image: tykio/tyk-gateway:v5.8.0
+    container_name: argus-example-tyk-gateway
+    restart: unless-stopped
+
+    ports:
+      - "8080:8080"
+
+    volumes:
+      - ./tyk/tyk.conf:/opt/tyk-gateway/tyk.conf
+      - ./tyk/apps:/opt/tyk-gateway/apps
+
+    depends_on:
+      - redis
+
+    networks:
+      - argus-example-network
+
+
+  tyk-pump:
+    image: tykio/tyk-pump-docker-pub:v1.11.0
+    container_name: argus-example-tyk-pump
+    restart: unless-stopped
+
+    ports:
+      - "8083:8083"
+
+    volumes:
+      - ./pump/pump.conf:/opt/tyk-pump/pump.conf
+
+    depends_on:
+      - redis
+      - postgres
+
+    networks:
+      - argus-example-network
+
+
+  employee-service:
+    build: ./employee-service
+    container_name: argus-example-employee-service
+    restart: unless-stopped
+
+    environment:
+      DATABASE_URL: postgresql://tyk:tyk@postgres:5432/employees
+
+    depends_on:
+      - postgres
+
+    networks:
+      - argus-example-network
+
+
+networks:
+  argus-example-network:
+    driver: bridge
+
+volumes:
+  argus_example_postgres_data:

@@ -1,0 +1,650 @@
+"""[6] Dashboard -- a read-only status page showing what Argus is actually
+doing: traffic volume, rule/detector trip counts, and recent incidents
+with severity, root cause, and recommended action. Runs as a sixth
+asyncio task inside the same container/process as the other five stages
+-- no new container, no new database, it reads the Redis Streams and
+counters the pipeline already writes, plus a light Postgres query for
+the traffic chart.
+
+Self-contained by design: system font stack (no CDN), hand-computed SVG
+for the chart (no charting library) -- this has to render correctly in
+on-prem/air-gapped customer environments with no outbound internet
+access from the browser.
+
+Color and mark choices follow the dataviz skill's validated palette
+(references/palette.md): the four-step status ramp (good/warning/
+serious/critical) for severity, the single sequential blue hue for the
+traffic trend (a magnitude-over-time job), 2px lines, ~10% opacity area
+fill, hairline gridlines, and a legend-free single-series chart (its own
+label already names what's plotted).
+"""
+
+import html
+import logging
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+
+from db import fetch_traffic_buckets
+from redis_streams import (
+    CANDIDATES_STREAM,
+    INCIDENTS_STREAM,
+    RULE_TRIP_COUNTS_KEY,
+    TRAFFIC_STREAM,
+    get_redis,
+)
+
+logger = logging.getLogger("argus.dashboard")
+
+PORT = int(os.environ.get("DASHBOARD_PORT", "8090"))
+RECENT_INCIDENTS_LIMIT = 25
+SEVERITY_WINDOW_SAMPLE = 500  # how many recent incidents to scan for the 24h severity breakdown
+TRAFFIC_WINDOW_MINUTES = 60
+TRAFFIC_BUCKET_SECONDS = 120
+
+# Status palette (dataviz skill references/palette.md) -- fixed, never
+# themed, mode-invariant. Ordered low -> critical.
+SEVERITY_ORDER = ["low", "medium", "high", "critical"]
+SEVERITY_COLOR = {
+    "low": "#0ca30c",
+    "medium": "#fab219",
+    "high": "#ec835a",
+    "critical": "#d03b3b",
+}
+SEVERITY_LABEL = {"low": "Low", "medium": "Medium", "high": "High", "critical": "Critical"}
+
+_APP_DIR = Path(__file__).resolve().parent
+LOGO_PATH = _APP_DIR / "images" / "argus-logo-header.png"
+
+app = FastAPI()
+
+
+# ---------------------------------------------------------------- data --
+
+def _stream_depth(r, stream: str) -> int:
+    try:
+        return r.xlen(stream)
+    except Exception:
+        return 0
+
+
+def _rule_trip_counts(r) -> list:
+    counts = r.hgetall(RULE_TRIP_COUNTS_KEY)
+    pairs = [(rule, int(n)) for rule, n in counts.items()]
+    return sorted(pairs, key=lambda p: p[1], reverse=True)
+
+
+def _recent_incidents(r, limit: int) -> list:
+    entries = r.xrevrange(INCIDENTS_STREAM, count=limit)
+    return [{"id": entry_id, **fields} for entry_id, fields in entries]
+
+
+def _severity_counts_24h(r) -> dict:
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+    counts = {s: 0 for s in SEVERITY_ORDER}
+    for _entry_id, fields in r.xrevrange(INCIDENTS_STREAM, count=SEVERITY_WINDOW_SAMPLE):
+        try:
+            ts = datetime.fromisoformat(fields.get("triggered_at", ""))
+        except (ValueError, TypeError):
+            continue
+        if ts < cutoff:
+            break  # entries are newest-first; once we're past the window, stop
+        severity = fields.get("severity", "low")
+        if severity in counts:
+            counts[severity] += 1
+    return counts
+
+
+def _traffic_series(minutes: int, bucket_seconds: int) -> list:
+    """[(bucket_start: datetime, count: int), ...], oldest first, zero-filled
+    for continuity even where Postgres returned no rows for a bucket."""
+    since = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    try:
+        rows = fetch_traffic_buckets(since, bucket_seconds)
+    except Exception:
+        logger.exception("traffic chart query failed")
+        return []
+
+    by_bucket = {}
+    for row in rows:
+        bucket_start = row["bucket_start"]
+        if bucket_start.tzinfo is None:
+            bucket_start = bucket_start.replace(tzinfo=timezone.utc)
+        by_bucket[bucket_start] = int(row["count"])
+
+    num_buckets = max(1, (minutes * 60) // bucket_seconds)
+    start = since.replace(microsecond=0)
+    start -= timedelta(seconds=start.timestamp() % bucket_seconds)
+    series = []
+    for i in range(num_buckets):
+        bucket_start = start + timedelta(seconds=i * bucket_seconds)
+        series.append((bucket_start, by_bucket.get(bucket_start, 0)))
+    return series
+
+
+# --------------------------------------------------------------- format --
+
+def _relative_time(iso_str: str) -> str:
+    try:
+        ts = datetime.fromisoformat(iso_str)
+    except (ValueError, TypeError):
+        return iso_str or "?"
+    seconds = int((datetime.now(timezone.utc) - ts).total_seconds())
+    if seconds < 60:
+        return f"{seconds}s ago"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86400}d ago"
+
+
+def _incident_id(raw_id: str) -> str:
+    ts_part = (raw_id or "").split("-", 1)[0]
+    return f"INC-{ts_part[-8:]}" if ts_part else "INC-unknown"
+
+
+# ------------------------------------------------------------- chart svg --
+
+def _render_traffic_chart(series: list) -> str:
+    if not series or not any(count for _, count in series):
+        return (
+            '<div class="chart-empty">No traffic in the last '
+            f"{TRAFFIC_WINDOW_MINUTES} minutes yet.</div>"
+        )
+
+    width, height = 760, 180
+    pad_left, pad_right, pad_top, pad_bottom = 8, 8, 12, 22
+    plot_w = width - pad_left - pad_right
+    plot_h = height - pad_top - pad_bottom
+
+    counts = [c for _, c in series]
+    max_count = max(max(counts), 1)
+    y_max = max_count * 1.15
+
+    n = len(series)
+    step = plot_w / max(n - 1, 1)
+
+    def xy(i, count):
+        x = pad_left + i * step
+        y = pad_top + plot_h - (count / y_max) * plot_h
+        return x, y
+
+    points = [xy(i, c) for i, (_, c) in enumerate(series)]
+    line_path = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+    baseline_y = pad_top + plot_h
+    area_path = (
+        line_path
+        + f" L {points[-1][0]:.1f},{baseline_y:.1f}"
+        + f" L {points[0][0]:.1f},{baseline_y:.1f} Z"
+    )
+
+    # Three recessive hairline gridlines + baseline.
+    gridlines = "".join(
+        f'<line class="grid" x1="{pad_left}" x2="{width - pad_right}" '
+        f'y1="{pad_top + plot_h * frac:.1f}" y2="{pad_top + plot_h * frac:.1f}"/>'
+        for frac in (0.0, 0.5)
+    )
+
+    # Sparse hover targets with native tooltips -- one per bucket, wide
+    # enough to be an easy hit target without a JS layer.
+    hit_w = max(step, 4)
+    hovers = []
+    for i, ((bucket_start, count), (x, y)) in enumerate(zip(series, points)):
+        label = f"{bucket_start.strftime('%H:%M')} — {count} request{'s' if count != 1 else ''}"
+        hovers.append(
+            f'<rect class="hit" x="{x - hit_w / 2:.1f}" y="{pad_top}" '
+            f'width="{hit_w:.1f}" height="{plot_h}"><title>{html.escape(label)}</title></rect>'
+        )
+
+    # Endpoint emphasis -- the latest point, per marks-and-anatomy.md.
+    last_x, last_y = points[-1]
+    endpoint = (
+        f'<circle class="endpoint" cx="{last_x:.1f}" cy="{last_y:.1f}" r="4"/>'
+    )
+
+    first_label = series[0][0].strftime("%H:%M")
+    last_label = series[-1][0].strftime("%H:%M")
+
+    return f"""
+    <svg class="traffic-chart" viewBox="0 0 {width} {height}" preserveAspectRatio="none" role="img"
+         aria-label="Request volume over the last {TRAFFIC_WINDOW_MINUTES} minutes">
+      {gridlines}
+      <path class="area" d="{area_path}"/>
+      <path class="line" d="{line_path}"/>
+      {endpoint}
+      {''.join(hovers)}
+      <text class="axis-label" x="{pad_left}" y="{height - 6}">{first_label}</text>
+      <text class="axis-label" x="{width - pad_right}" y="{height - 6}" text-anchor="end">{last_label}</text>
+    </svg>
+    """
+
+
+# -------------------------------------------------------------- fragments --
+
+def _severity_tiles(counts: dict) -> str:
+    tiles = []
+    for sev in SEVERITY_ORDER:
+        color = SEVERITY_COLOR[sev]
+        tiles.append(
+            f'<div class="tile">'
+            f'<div class="tile-label"><span class="dot" style="--dot-color:{color}"></span>'
+            f'{SEVERITY_LABEL[sev]} (24h)</div>'
+            f'<div class="tile-value">{counts.get(sev, 0)}</div>'
+            f"</div>"
+        )
+    return "".join(tiles)
+
+
+def _severity_pill(severity: str) -> str:
+    color = SEVERITY_COLOR.get(severity, SEVERITY_COLOR["low"])
+    label = SEVERITY_LABEL.get(severity, html.escape(severity or "low"))
+    return (
+        f'<span class="pill"><span class="dot" style="--dot-color:{color}"></span>{label}</span>'
+    )
+
+
+def _incident_rows(incidents: list) -> str:
+    if not incidents:
+        return (
+            '<div class="empty-state">No incidents yet -- either traffic is quiet, '
+            "or nothing has tripped a rule or statistical detector.</div>"
+        )
+    rows = []
+    for inc in incidents:
+        title = inc.get("title") or inc.get("explanation") or "Untitled incident"
+        api = inc.get("api_name") or inc.get("api_id") or "—"
+        rule = f"{inc.get('source', '')}/{inc.get('rule', '')}".strip("/") or "—"
+        endpoint = f"{inc.get('method', '')} {inc.get('path', '')}".strip() or "—"
+        rows.append(f"""
+          <details class="incident-row">
+            <summary>
+              {_severity_pill(inc.get("severity", "low"))}
+              <span class="incident-id mono">{html.escape(_incident_id(inc.get("id", "")))}</span>
+              <span class="incident-title">{html.escape(title)}</span>
+              <span class="incident-meta mono">{html.escape(rule)}</span>
+              <span class="incident-meta mono">{html.escape(api)}</span>
+              <span class="incident-meta mono incident-endpoint" title="{html.escape(endpoint)}">{html.escape(endpoint)}</span>
+              <span class="incident-when">{html.escape(_relative_time(inc.get("triggered_at", "")))}</span>
+              <span class="chevron" aria-hidden="true">&#9662;</span>
+            </summary>
+            <div class="incident-body">
+              <div class="field field-explanation">
+                <span class="field-label">Explanation</span>
+                <p>{html.escape(inc.get("explanation") or "—")}</p>
+              </div>
+              <div class="field field-cause">
+                <span class="field-label">Root cause</span>
+                <p>{html.escape(inc.get("root_cause") or "—")}</p>
+              </div>
+              <div class="field field-action">
+                <span class="field-label">Suggested action</span>
+                <p>{html.escape(inc.get("recommended_action") or "—")}</p>
+              </div>
+            </div>
+          </details>
+        """)
+    return "".join(rows)
+
+
+def _rule_trip_rows(rule_counts: list) -> str:
+    if not rule_counts:
+        return '<tr><td colspan="2" class="empty">No rules have tripped yet.</td></tr>'
+    return "".join(
+        f'<tr><td class="mono">{html.escape(rule)}</td><td class="mono num">{count}</td></tr>'
+        for rule, count in rule_counts
+    )
+
+
+# ---------------------------------------------------------------- page --
+
+def _render_page(
+    traffic_depth: int,
+    candidates_depth: int,
+    incidents_depth: int,
+    severity_counts: dict,
+    traffic_series: list,
+    rule_counts: list,
+    incidents: list,
+) -> str:
+    total_24h = sum(severity_counts.values())
+
+    return f"""<!doctype html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Argus</title>
+<style>
+{_CSS}
+</style>
+</head>
+<body>
+<div class="scanline"></div>
+<div class="wrap">
+  <header class="page-header">
+    <div class="brand">
+      <div class="brand-badge">
+        <img src="/logo.png" class="brand-logo" alt="Argus -- Observe. Analyze. Protect.">
+      </div>
+      <p class="subtitle">AI traffic monitoring for Tyk API Gateway &middot; auto-refreshes every 5s (pauses while an incident is expanded)</p>
+    </div>
+    <button class="theme-toggle" onclick="argusToggleTheme()" aria-label="Toggle color theme">&#9680;</button>
+  </header>
+
+  <section class="tiles" aria-label="Incidents in the last 24 hours">
+    <div class="tile tile-total">
+      <div class="tile-label">Incidents (24h)</div>
+      <div class="tile-value">{total_24h}</div>
+    </div>
+    {_severity_tiles(severity_counts)}
+  </section>
+
+  <section class="card">
+    <h2>Traffic <span class="h2-sub">last {TRAFFIC_WINDOW_MINUTES} minutes, requests per {TRAFFIC_BUCKET_SECONDS // 60}-minute bucket</span></h2>
+    {_render_traffic_chart(traffic_series)}
+  </section>
+
+  <section class="card">
+    <h2>Incidents</h2>
+    <div class="incident-list">
+      {_incident_rows(incidents)}
+    </div>
+  </section>
+
+  <div class="grid-2">
+    <section class="card">
+      <h2>Rule / detector trips</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Rule</th><th class="num-head">Trips</th></tr></thead>
+          <tbody>{_rule_trip_rows(rule_counts)}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Pipeline depth</h2>
+      <div class="table-wrap">
+        <table>
+          <tbody>
+            <tr><td class="mono">tyk:traffic</td><td class="mono num">{traffic_depth}</td></tr>
+            <tr><td class="mono">tyk:candidates</td><td class="mono num">{candidates_depth}</td></tr>
+            <tr><td class="mono">tyk:incidents</td><td class="mono num">{incidents_depth}</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</div>
+<script>
+function argusToggleTheme() {{
+  const root = document.documentElement;
+  const current = root.getAttribute('data-theme')
+    || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  root.setAttribute('data-theme', current === 'dark' ? 'light' : 'dark');
+}}
+setInterval(function() {{
+  if (document.querySelector('.incident-row[open]')) return;
+  window.location.reload();
+}}, 5000);
+</script>
+</body></html>"""
+
+
+# --------------------------------------------------------------- routes --
+
+@app.get("/logo.png")
+def logo() -> FileResponse:
+    return FileResponse(LOGO_PATH, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard() -> str:
+    r = get_redis()
+    return _render_page(
+        _stream_depth(r, TRAFFIC_STREAM),
+        _stream_depth(r, CANDIDATES_STREAM),
+        _stream_depth(r, INCIDENTS_STREAM),
+        _severity_counts_24h(r),
+        _traffic_series(TRAFFIC_WINDOW_MINUTES, TRAFFIC_BUCKET_SECONDS),
+        _rule_trip_counts(r),
+        _recent_incidents(r, RECENT_INCIDENTS_LIMIT),
+    )
+
+
+@app.get("/api/incidents")
+def api_incidents() -> JSONResponse:
+    r = get_redis()
+    return JSONResponse(_recent_incidents(r, RECENT_INCIDENTS_LIMIT))
+
+
+async def run() -> None:
+    logger.info("dashboard started on :%d", PORT)
+    config = uvicorn.Config(app, host="0.0.0.0", port=PORT, log_level="warning")
+    server = uvicorn.Server(config)
+    await server.serve()
+
+
+# ------------------------------------------------------------------ css --
+# Tokens follow the dataviz skill's validated palette (references/palette.md):
+# chart chrome/ink, the sequential blue hue (traffic chart), and the fixed
+# status ramp (severity). Both light and dark are selected, not an
+# automatic flip -- dark values are declared under both the OS media query
+# and the data-theme toggle scope, with the toggle winning either way.
+_CSS = """
+  :root {
+    color-scheme: light;
+    --surface:        #fcfcfb;
+    --surface-2:      #f9f9f7;
+    --panel:          #ffffff;
+    --border:         rgba(11,11,11,0.10);
+    --text-primary:   #0b0b0b;
+    --text-secondary: #52514e;
+    --text-muted:     #898781;
+    --grid:           #e1e0d9;
+    --sequential:     #2a78d6;
+    --sequential-fill: rgba(42,120,214,0.10);
+
+    /* -- brand accent, sampled from the Argus logo -- mode-invariant, chrome/decoration only,
+       never used where it would carry semantic meaning (severity, chart data stay untouched) -- */
+    --brand:          #c8fb0a;
+    --brand-dim:       rgba(200,251,10,0.14);
+    --brand-glow:      rgba(200,251,10,0.45);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --surface:        #0d0d0d;
+      --surface-2:      #131313;
+      --panel:          #1a1a19;
+      --border:         rgba(255,255,255,0.10);
+      --text-primary:   #ffffff;
+      --text-secondary: #c3c2b7;
+      --text-muted:     #898781;
+      --grid:           #2c2c2a;
+      --sequential:     #3987e5;
+      --sequential-fill: rgba(57,135,229,0.14);
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --surface:        #0d0d0d;
+    --surface-2:      #131313;
+    --panel:          #1a1a19;
+    --border:         rgba(255,255,255,0.10);
+    --text-primary:   #ffffff;
+    --text-secondary: #c3c2b7;
+    --text-muted:     #898781;
+    --grid:           #2c2c2a;
+    --sequential:     #3987e5;
+    --sequential-fill: rgba(57,135,229,0.14);
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--surface-2);
+    color: var(--text-primary);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 1.25rem 4rem; }
+
+  /* -- signature top scanline, echoes the logo's targeting-eye motif -- */
+  .scanline {
+    height: 3px; width: 100%;
+    background: linear-gradient(90deg, transparent, var(--brand) 50%, transparent);
+    box-shadow: 0 0 12px var(--brand-glow);
+    margin-bottom: 1.75rem;
+  }
+
+  .page-header {
+    display: flex; align-items: center; justify-content: space-between;
+    margin: 1.5rem 0 1.75rem;
+  }
+  .brand { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  .brand-badge {
+    background: #050505; border-radius: 10px; padding: 0.4rem 0.9rem;
+    border: 1px solid var(--brand-dim);
+    box-shadow: 0 0 0 1px rgba(0,0,0,0.4), 0 0 20px var(--brand-glow);
+    line-height: 0;
+  }
+  .brand-logo { height: 40px; width: auto; display: block; }
+  .subtitle { color: var(--text-muted); font-size: 0.85rem; margin: 0; }
+  .theme-toggle {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    width: 2.25rem; height: 2.25rem; font-size: 1rem; cursor: pointer; color: var(--text-secondary);
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+  }
+  .theme-toggle:hover {
+    color: var(--text-primary); border-color: var(--brand); box-shadow: 0 0 10px var(--brand-dim);
+  }
+
+  @media (max-width: 560px) {
+    .page-header { flex-direction: column; align-items: flex-start; gap: 1rem; }
+  }
+
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.85rem; margin-bottom: 1.5rem; }
+  .tile {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 0.95rem 1.1rem;
+  }
+  .tile-total { border-color: var(--brand); box-shadow: 0 0 0 1px var(--brand-dim), 0 0 18px var(--brand-dim); }
+  .tile-label {
+    font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase;
+    letter-spacing: 0.05em; display: flex; align-items: center; gap: 0.4rem;
+  }
+  .tile-value {
+    font-size: 1.9rem; font-weight: 600; margin-top: 0.15rem;
+    font-variant-numeric: proportional-nums;
+  }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 1.25rem 1.35rem; margin-bottom: 1.25rem;
+  }
+  h2 {
+    font-size: 0.8rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+    color: var(--text-secondary); margin: 0 0 0.9rem;
+  }
+  .h2-sub { font-weight: 400; text-transform: none; letter-spacing: normal; color: var(--text-muted); font-size: 0.78rem; }
+
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem; }
+  @media (max-width: 720px) { .grid-2 { grid-template-columns: 1fr; } }
+
+  /* -- severity dot + pill: color never carries meaning alone, label always present -- */
+  .dot {
+    display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    background: var(--dot-color); flex-shrink: 0;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 0.4rem;
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px;
+    padding: 0.2rem 0.65rem 0.2rem 0.5rem; font-size: 0.76rem; font-weight: 600;
+    color: var(--text-primary); white-space: nowrap;
+  }
+
+  /* -- traffic chart -- */
+  .traffic-chart { width: 100%; height: 180px; display: block; }
+  .traffic-chart .grid { stroke: var(--grid); stroke-width: 1; }
+  .traffic-chart .area { fill: var(--sequential-fill); stroke: none; }
+  .traffic-chart .line { fill: none; stroke: var(--sequential); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .traffic-chart .endpoint { fill: var(--sequential); stroke: var(--panel); stroke-width: 2; }
+  .traffic-chart .hit { fill: transparent; cursor: crosshair; }
+  .traffic-chart .axis-label { fill: var(--text-muted); font-size: 9px; font-family: system-ui, sans-serif; }
+  .chart-empty { color: var(--text-muted); font-size: 0.85rem; padding: 2.5rem 0; text-align: center; }
+
+  /* -- incident rows: horizontal, click a row to expand full detail -- */
+  .incident-list { display: flex; flex-direction: column; gap: 0.5rem; }
+  .incident-row {
+    border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+    overflow: hidden;
+  }
+  .incident-row > summary {
+    display: flex; align-items: center; gap: 0.75rem;
+    padding: 0.7rem 1rem; cursor: pointer; list-style: none; font-size: 0.82rem;
+  }
+  .incident-row > summary::-webkit-details-marker { display: none; }
+  .incident-row > summary::marker { content: ""; }
+  .incident-row > summary:hover { background: var(--surface-2); box-shadow: inset 3px 0 0 var(--brand); }
+  .incident-row[open] { border-color: var(--brand-dim); }
+  .incident-id { color: var(--text-muted); font-size: 0.72rem; flex-shrink: 0; }
+  .incident-title {
+    flex: 1 1 auto; min-width: 0; font-weight: 600; color: var(--text-primary);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .incident-meta { color: var(--text-muted); font-size: 0.74rem; flex-shrink: 0; white-space: nowrap; }
+  .incident-endpoint { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+  .incident-when { font-size: 0.72rem; color: var(--text-muted); white-space: nowrap; flex-shrink: 0; }
+  .chevron { color: var(--text-muted); font-size: 0.7rem; flex-shrink: 0; transition: transform 0.15s ease; }
+  .incident-row[open] .chevron { transform: rotate(180deg); }
+  .incident-row[open] > summary { border-bottom: 1px solid var(--border); }
+  .incident-body {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.75rem;
+    padding: 0.9rem; background: var(--surface-2);
+  }
+  .field {
+    background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--field-accent);
+    border-radius: 8px; padding: 0.7rem 0.85rem;
+  }
+  .field-explanation { --field-accent: var(--sequential); }
+  .field-cause { --field-accent: #fab219; }
+  .field-action { --field-accent: #0ca30c; }
+  .field-label {
+    display: flex; align-items: center; gap: 0.4rem;
+    font-size: 0.66rem; font-weight: 700; color: var(--field-accent);
+    text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.35rem;
+  }
+  .field-label::before {
+    content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--field-accent); flex-shrink: 0;
+  }
+  .field p { margin: 0; font-size: 0.82rem; color: var(--text-primary); line-height: 1.55; }
+  .empty-state { color: var(--text-muted); font-size: 0.85rem; padding: 1.5rem 0; text-align: center; }
+
+  @media (max-width: 900px) {
+    .incident-body { grid-template-columns: 1fr; }
+  }
+
+  @media (max-width: 720px) {
+    .incident-row > summary { flex-wrap: wrap; }
+    .incident-title { flex-basis: 100%; order: 1; white-space: normal; }
+  }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+  th {
+    text-align: left; color: var(--text-muted); font-weight: 600; padding: 0.4rem 0.6rem;
+    border-bottom: 1px solid var(--border); font-size: 0.68rem; text-transform: uppercase;
+    letter-spacing: 0.04em; white-space: nowrap;
+  }
+  .num-head { text-align: right; }
+  td { padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+  td.mono { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 0.78rem; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.empty { color: var(--text-muted); text-align: center; padding: 1.2rem; }
+"""

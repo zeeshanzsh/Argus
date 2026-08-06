@@ -1,0 +1,177 @@
+"""[2] Rule Engine -- consumes the traffic stream, maintains simple
+Redis-backed rolling windows per API, and evaluates fixed threshold rules.
+Fires a candidate onto `tyk:candidates` only when a rule actually trips --
+this (together with the ML detector) is what gates traffic away from the
+LLM, so ordinary traffic never triggers a Claude call.
+
+All thresholds are env-var tunable -- see argus/README.md for the full
+list and defaults.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import statistics
+import time
+from datetime import datetime, timezone
+
+import redis
+
+from redis_streams import (
+    CANDIDATES_STREAM,
+    CANDIDATES_STREAM_MAXLEN,
+    RULE_TRIP_COUNTS_KEY,
+    TRAFFIC_STREAM,
+    ensure_group,
+    get_redis,
+)
+
+logger = logging.getLogger("argus.rules")
+
+GROUP = "rules"
+CONSUMER = "rules-1"
+
+AUTH_FAIL_THRESHOLD = int(os.environ.get("RULE_AUTH_FAIL_THRESHOLD", "5"))
+AUTH_FAIL_WINDOW = int(os.environ.get("RULE_AUTH_FAIL_WINDOW_SECONDS", "60"))
+
+RATE_5XX_THRESHOLD = float(os.environ.get("RULE_5XX_RATE_THRESHOLD", "0.2"))
+RATE_5XX_WINDOW = int(os.environ.get("RULE_5XX_WINDOW_SECONDS", "60"))
+RATE_5XX_MIN_SAMPLES = int(os.environ.get("RULE_5XX_MIN_SAMPLES", "5"))
+
+IP_ABUSE_THRESHOLD = int(os.environ.get("RULE_IP_ABUSE_THRESHOLD", "50"))
+IP_ABUSE_WINDOW = int(os.environ.get("RULE_IP_ABUSE_WINDOW_SECONDS", "60"))
+
+LATENCY_MULTIPLIER = float(os.environ.get("RULE_LATENCY_MULTIPLIER", "5"))
+LATENCY_MIN_SAMPLES = int(os.environ.get("RULE_LATENCY_MIN_SAMPLES", "10"))
+LATENCY_SAMPLE_SIZE = 200
+
+
+def _window_count(r, key: str, window_seconds: int, member: str, now: float) -> int:
+    r.zadd(key, {member: now})
+    r.zremrangebyscore(key, "-inf", now - window_seconds)
+    r.expire(key, window_seconds * 2)
+    return r.zcard(key)
+
+
+def _emit_candidate(
+    r, rule: str, category: str, api_id: str, api_name: str, method: str, path: str, evidence: dict
+) -> None:
+    now = datetime.now(timezone.utc)
+    r.xadd(
+        CANDIDATES_STREAM,
+        {
+            "source": "rule",
+            "rule": rule,
+            "category": category,
+            "api_id": api_id or "",
+            "api_name": api_name or "",
+            "method": method or "",
+            "path": path or "",
+            "triggered_at": now.isoformat(),
+            "window_start": now.timestamp() - 300,
+            "window_end": now.timestamp(),
+            "evidence": json.dumps(evidence),
+        },
+        maxlen=CANDIDATES_STREAM_MAXLEN,
+    )
+    r.hincrby(RULE_TRIP_COUNTS_KEY, rule, 1)
+    logger.warning("[rule:%s] tripped for api_id=%s evidence=%s", rule, api_id, evidence)
+
+
+def _handle_event(r, fields: dict) -> None:
+    api_id = fields.get("api_id", "")
+    api_name = fields.get("api_name", "")
+    ip = fields.get("ip_address", "")
+    method = fields.get("method", "")
+    path = fields.get("path", "")
+    now = time.time()
+
+    try:
+        response_code = int(fields.get("response_code") or 0)
+    except ValueError:
+        response_code = 0
+    try:
+        latency = float(fields.get("request_time_ms") or 0)
+    except ValueError:
+        latency = 0.0
+
+    member = f"{now}:{method}:{path}:{ip}"
+
+    # -- auth failure burst --
+    if response_code in (401, 403):
+        count = _window_count(r, f"rules:authfail:{api_id}", AUTH_FAIL_WINDOW, member, now)
+        if count >= AUTH_FAIL_THRESHOLD:
+            _emit_candidate(
+                r, "auth_fail_burst", "security", api_id, api_name, method, path,
+                {"count": count, "window_seconds": AUTH_FAIL_WINDOW, "threshold": AUTH_FAIL_THRESHOLD, "last_ip": ip},
+            )
+
+    # -- 5xx error rate --
+    total = _window_count(r, f"rules:total:{api_id}", RATE_5XX_WINDOW, member, now)
+    if response_code >= 500:
+        errors = _window_count(r, f"rules:5xx:{api_id}", RATE_5XX_WINDOW, member, now)
+        if total >= RATE_5XX_MIN_SAMPLES and errors / total >= RATE_5XX_THRESHOLD:
+            _emit_candidate(
+                r, "error_rate_5xx", "error", api_id, api_name, method, path,
+                {"errors": errors, "total": total, "rate": round(errors / total, 3), "threshold": RATE_5XX_THRESHOLD},
+            )
+
+    # -- per-IP abuse --
+    if ip:
+        ip_count = _window_count(r, f"rules:ip:{api_id}:{ip}", IP_ABUSE_WINDOW, member, now)
+        if ip_count >= IP_ABUSE_THRESHOLD:
+            _emit_candidate(
+                r, "ip_abuse", "security", api_id, api_name, method, path,
+                {"ip": ip, "count": ip_count, "window_seconds": IP_ABUSE_WINDOW, "threshold": IP_ABUSE_THRESHOLD},
+            )
+
+    # -- latency spike vs. rolling median --
+    if latency > 0:
+        lat_key = f"rules:latencies:{api_id}"
+        history = [float(x) for x in r.lrange(lat_key, 0, -1)]
+        r.lpush(lat_key, latency)
+        r.ltrim(lat_key, 0, LATENCY_SAMPLE_SIZE - 1)
+        r.expire(lat_key, RATE_5XX_WINDOW * 10)
+        if len(history) >= LATENCY_MIN_SAMPLES:
+            baseline = statistics.median(history)
+            if baseline > 0 and latency >= baseline * LATENCY_MULTIPLIER:
+                _emit_candidate(
+                    r, "latency_spike", "traffic", api_id, api_name, method, path,
+                    {"latency_ms": latency, "baseline_median_ms": baseline, "multiplier": LATENCY_MULTIPLIER},
+                )
+
+
+async def run() -> None:
+    r = get_redis()
+    ensure_group(r, TRAFFIC_STREAM, GROUP)
+    logger.info(
+        "rule engine started: auth_fail>=%d/%ds, 5xx_rate>=%.0f%%/%ds (min %d samples), "
+        "ip_abuse>=%d/%ds, latency>=%sx rolling median",
+        AUTH_FAIL_THRESHOLD, AUTH_FAIL_WINDOW, RATE_5XX_THRESHOLD * 100, RATE_5XX_WINDOW,
+        RATE_5XX_MIN_SAMPLES, IP_ABUSE_THRESHOLD, IP_ABUSE_WINDOW, LATENCY_MULTIPLIER,
+    )
+    while True:
+        try:
+            resp = await asyncio.to_thread(
+                r.xreadgroup, GROUP, CONSUMER, {TRAFFIC_STREAM: ">"}, count=50, block=5000
+            )
+            if not resp:
+                continue
+            for _stream, entries in resp:
+                for entry_id, fields in entries:
+                    try:
+                        _handle_event(r, fields)
+                    except Exception:
+                        logger.exception("rule engine failed to process entry %s", entry_id)
+                    r.xack(TRAFFIC_STREAM, GROUP, entry_id)
+        except redis.exceptions.TimeoutError:
+            # Expected: the client-side socket read timeout for a blocking
+            # XREADGROUP call can fire a few ms before the server's own
+            # `block` window elapses under normal network jitter -- it
+            # just means "no new messages this cycle," not a real failure.
+            # Loop back around immediately and issue another blocking read.
+            continue
+        except Exception:
+            logger.exception("rule engine cycle failed")
+            await asyncio.sleep(2)

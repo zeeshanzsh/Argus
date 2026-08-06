@@ -1,0 +1,32 @@
+{
+  "name": "Employee API",
+  "api_id": "employee-api",
+  "org_id": "default",
+  "use_keyless": true,
+  "active": true,
+  "protocol": "http",
+  "proxy": {
+    "listen_path": "/api/v1/employees/employee",
+    "target_url": "http://employee-service:5000/employees",
+    "strip_listen_path": true
+  },
+  "version_data": {
+    "not_versioned": true,
+    "versions": {
+      "Default": {
+        "name": "Default",
+        "use_extended_paths": true,
+        "extended_paths": {
+          "rate_limit": [
+            {
+              "path": "",
+              "method": "POST",
+              "rate": 5,
+              "per": 86400
+            }
+          ]
+        }
+      }
+    }
+  }
+}

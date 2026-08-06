@@ -1,0 +1,10 @@
+# One line per deployment/change: <ISO8601 timestamp> | <description>
+#
+# The orchestrator (orchestrator.py) tails this file -- entries from the
+# last 24h -- to correlate anomalies with recent changes. Append a line
+# whenever you deploy or change something relevant to this stack, either
+# by hand or from your own deploy script/CI step. Blank lines and lines
+# starting with # are ignored.
+#
+# Example:
+# 2026-08-05T12:00:00+00:00 | Rolled out tyk-gateway v5.8.0 and added the employee API

@@ -1,0 +1,74 @@
+services:
+
+  argus-redis:
+    image: redis:8-alpine
+    container_name: argus-redis
+    restart: unless-stopped
+
+    # Internal to Argus only -- pipeline state (tyk:traffic, tyk:candidates,
+    # tyk:incidents, rule-trip counters). Never shared with the customer's
+    # own Tyk Gateway Redis; no port published to the host by default.
+    volumes:
+      - argus_redis_data:/data
+
+    networks:
+      - argus-network
+
+
+  argus:
+    build: ./argus
+    container_name: argus
+    restart: unless-stopped
+
+    ports:
+      - "${DASHBOARD_PORT:-8090}:8090"
+
+    environment:
+      # Customer's existing Tyk Pump analytics database (required).
+      # Set DATABASE_URL directly, or fill in the discrete fields below --
+      # DATABASE_URL wins if both are set.
+      DATABASE_URL: ${DATABASE_URL:-}
+      POSTGRES_HOST: ${POSTGRES_HOST:-}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_USER: ${POSTGRES_USER:-}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_DB: ${POSTGRES_DB:-}
+      ANALYTICS_TABLE: ${ANALYTICS_TABLE:-tyk_analytics}
+
+      # Optional: directory of the customer's own Tyk API definition JSON
+      # files, if mounted (see the volumes section below) -- lets Argus
+      # include the affected API's own definition in incident context.
+      TYK_API_DEFINITIONS_DIR: ${TYK_API_DEFINITIONS_DIR:-}
+
+      # Argus's own internal Redis -- bundled (argus-redis) by default,
+      # or point at any Redis the customer prefers.
+      REDIS_HOST: ${REDIS_HOST:-argus-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_STREAM_DB: ${REDIS_STREAM_DB:-0}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+
+      # LLM provider for the analyst agents.
+      PROVIDER: ${PROVIDER:-openai}
+      LLM_MODEL: ${LLM_MODEL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+    depends_on:
+      - argus-redis
+
+    volumes:
+      - argus_logs:/app/logs
+      - ./deployments.log:/app/deployments.log
+      - ./ARCHITECTURE.md:/app/ARCHITECTURE.md:ro
+
+    networks:
+      - argus-network
+
+
+networks:
+  argus-network:
+    driver: bridge
+
+volumes:
+  argus_redis_data:
+  argus_logs:
