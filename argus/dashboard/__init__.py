@@ -74,6 +74,9 @@ SEVERITY_LABEL = {"low": "Low", "medium": "Medium", "high": "High", "critical": 
 
 _APP_DIR = Path(__file__).resolve().parent
 LOGO_PATH = _APP_DIR / "images" / "argus-logo-header.png"
+FAVICON_ICO_PATH = _APP_DIR / "images" / "favicon.ico"
+FAVICON_PNG_PATH = _APP_DIR / "images" / "favicon-32.png"
+APPLE_TOUCH_ICON_PATH = _APP_DIR / "images" / "favicon-180.png"
 
 app = FastAPI()
 
@@ -404,6 +407,9 @@ def _render_page(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Argus</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
 {_CSS}
 </style>
@@ -489,6 +495,21 @@ setInterval(function() {{
 @app.get("/logo.png")
 def logo() -> FileResponse:
     return FileResponse(LOGO_PATH, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/favicon.ico")
+def favicon_ico() -> FileResponse:
+    return FileResponse(FAVICON_ICO_PATH, media_type="image/x-icon", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/favicon-32.png")
+def favicon_png() -> FileResponse:
+    return FileResponse(FAVICON_PNG_PATH, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/apple-touch-icon.png")
+def apple_touch_icon() -> FileResponse:
+    return FileResponse(APPLE_TOUCH_ICON_PATH, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1016,6 +1037,9 @@ _POLICY_PAGE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Argus -- Policy</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="/favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
 __CSS__
 </style>
