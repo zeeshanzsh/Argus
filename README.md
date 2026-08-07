@@ -47,28 +47,6 @@ chart, the incident list, one incident expanded to show what the AI
 actually produces (explanation, root cause, suggested action), and the
 `/policy` page for defining your own detection rules.
 
-## How is this different from Grafana or a typical monitoring tool?
-
-The short version: **Grafana shows you data, Argus explains it.**
-
-| | Grafana / typical monitoring | Argus |
-|---|---|---|
-| **What you get on an anomaly** | A chart crossing a threshold, or an alert like "error rate > 20%" | A written incident: what happened, **why** (root cause), and what to do about it |
-| **Who does the interpretation** | You — someone has to look at the graph and reason about it | An AI, automatically, per incident |
-| **Detection setup** | You build the dashboards, queries, and alert rules yourself for everything you care about | Six detectors ship built-in (auth bursts, 5xx spikes, IP abuse, latency spikes, plus two statistical ones) — covered before you write a single rule |
-| **Catches the unknown-unknowns?** | Only if you thought to query for it | Yes — a lightweight ML detector flags statistical drift and never-seen-before `(method, path)` combos nobody wrote a rule for |
-| **Context around an incident** | None — a threshold breach is just a number | Correlates the trigger against recent deploys, the API's own Tyk definition, and surrounding traffic metrics, then cites the specific one that explains it |
-| **Cost/noise model** | Every alert fires; volume scales with how noisy your thresholds are | Detection is free and runs on every request; the expensive AI call only fires on what's actually flagged, and is rate-capped per rule |
-| **Domain awareness** | Generic time-series tool — doesn't know what an "API" or "auth failure" is unless you encode that yourself | Purpose-built for Tyk Gateway traffic — understands APIs, endpoints, and auth semantics natively |
-
-Where Grafana still wins: general infrastructure visualization, ad-hoc
-querying across many data sources, long-term trend dashboards,
-CPU/memory/disk — none of that is Argus's job. Argus is narrow on
-purpose: **API traffic anomaly → triaged incident**, not a general
-observability platform. Think of it less as a Grafana replacement and
-more as the on-call engineer who reads the dashboards for you and writes
-the incident summary.
-
 ## Before you start
 
 Argus is the monitoring layer, not the gateway itself — it plugs into
