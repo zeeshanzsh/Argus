@@ -2,7 +2,7 @@
 
 *For infra-level architecture (containers, networking, databases) see
 [`ARCHITECTURE.md`](ARCHITECTURE.md). For every tunable env var and how to
-run/extend the system, see [`argus/README.md`](argus/README.md). This
+run/extend the system, see [`argus/README.md`](../argus/README.md). This
 document has one job: show the system at two distinct levels of detail —
 **high-level** (what it does, for anyone) and **low-level** (exactly how
 data moves, function by function, for an engineer) — and answer precisely
@@ -69,7 +69,7 @@ modify a rule, add a fourth agent, or debug why a candidate didn't fire.*
 | Rule Engine | `rules.py` | `tyk:traffic` (consumer group `rules`) | `tyk:candidates`, `stats:rule_trips` |
 | ML Detector | `ml_detector.py` | `tyk:traffic` (consumer group `ml`) | `tyk:candidates`, `stats:rule_trips` |
 | Orchestrator | `orchestrator.py` | `tyk:candidates` (consumer group `orchestrator`), Postgres, local files | `tyk:incidents`, logs |
-| Agents | `agents.py` | in-memory `context` dict from the orchestrator | `IncidentReport` (returned, not stored directly) |
+| Agents | `agents/` | in-memory `context` dict from the orchestrator | `IncidentReport` (returned, not stored directly) |
 
 ### Sequence: one candidate, start to finish
 
@@ -84,7 +84,7 @@ sequenceDiagram
     participant DB as db.py<br/>fetch_window()
     participant SM as summarize.py
     participant FS as Local files<br/>TYK_API_DEFINITIONS_DIR (optional),<br/>deployments.log,<br/>ARCHITECTURE.md
-    participant AG as agents.py<br/>run_analyst()
+    participant AG as agents/<br/>run_analyst()
     participant LLM as LLM<br/>OpenAI / Anthropic
 
     PG->>STR: fetch_window(since) — every 3s
@@ -124,7 +124,7 @@ doesn't. **An agent knows exactly two things, and nothing else:**
 
 1. **A static, per-category system prompt** — plain-English framing of
    what kinds of candidates it handles (quoted verbatim below). This is
-   baked into `agents.py` and never changes between calls.
+   baked into `agents/__init__.py` and never changes between calls.
 2. **The specific `context` dict the orchestrator built for *this one
    candidate*** — which rule fired, the exact numbers that tripped it,
    and everything the orchestrator could gather about the surrounding
@@ -300,6 +300,6 @@ plainly when the evidence doesn't support a definitive cause.
 
 ## Where to go next
 
-- **How to run it, every tunable threshold, test recipe:** [`argus/README.md`](argus/README.md)
+- **How to run it, every tunable threshold, test recipe:** [`argus/README.md`](../argus/README.md)
 - **Container/network/database layout:** [`ARCHITECTURE.md`](ARCHITECTURE.md)
-- **Setup and quick start:** [`README.md`](README.md)
+- **Setup and quick start:** [`README.md`](../README.md)

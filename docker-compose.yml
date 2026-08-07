@@ -66,7 +66,7 @@ services:
     volumes:
       - argus_logs:/app/logs
       - ./deployments.log:/app/deployments.log
-      - ./ARCHITECTURE.md:/app/ARCHITECTURE.md:ro
+      - ./docs/ARCHITECTURE.md:/app/ARCHITECTURE.md:ro
 
     networks:
       - argus-network

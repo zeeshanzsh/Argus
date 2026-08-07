@@ -9,7 +9,7 @@ not everything, on a timer, whether anything happened or not.
 the statistical detector actually flagged does, and each candidate gets
 exactly one LLM call.
 
-**Provider-agnostic.** The analyst agents (`agents.py`) are written once
+**Provider-agnostic.** The analyst agents (`agents/`) are written once
 against [LangChain](https://python.langchain.com)'s chat-model
 abstraction, not a specific vendor SDK. Which provider actually runs is a
 `PROVIDER` env var (`openai` or `anthropic`) -- switching is a restart, not
@@ -28,10 +28,10 @@ flowchart TB
         rules["[2] Rule Engine<br/>rules.py"]
         ml["[3] ML Detector<br/>ml_detector.py"]
         orch["[4] Orchestrator<br/>orchestrator.py"]
-        dash["[6] Dashboard<br/>dashboard.py :8090"]
+        dash["[6] Dashboard<br/>dashboard/ :8090"]
     end
 
-    analysts[["[5] LLM Analysts<br/>agents.py<br/>traffic / error / security"]]
+    analysts[["[5] LLM Analysts<br/>agents/<br/>traffic / error / security"]]
     log[("stdout + /app/logs/argus.log")]
 
     pg -->|tails every ~3s, read-only| stream
@@ -135,8 +135,8 @@ candidate, gathers correlating context before calling an LLM:
   customer's Tyk API definitions by default, so this is commonly empty in
   a real deployment -- the agent handles that the same way it handles an
   empty `recent_deployments`, it's just less to ground a root cause in.
-- **System documentation** -- the first ~2000 characters of the top-level
-  `ARCHITECTURE.md`.
+- **System documentation** -- the first ~2000 characters of
+  `docs/ARCHITECTURE.md`.
 
 It then routes the candidate to the matching analyst (by `category`) and
 logs the resulting incident report. This is also the natural place to add
@@ -144,7 +144,7 @@ real alerting later (a webhook call to Slack, PagerDuty, your own
 incident system) -- exactly one call site, right after the `logger.warning(...)`
 in `orchestrator.py:run`.
 
-### [5] LLM Analysts -- `agents.py`
+### [5] LLM Analysts -- `agents/`
 
 Three personas -- **Traffic/Latency**, **Error/Reliability**, **Security**
 -- one LLM call each, only when the orchestrator dispatches to them.
@@ -168,7 +168,7 @@ actually explains it rather than inventing a cause. Output is a structured
 **Provider-agnostic via LangChain.** `run_analyst()` is written once
 against `langchain_core`'s `BaseChatModel` interface
 (`.with_structured_output(IncidentReport)`), not a specific vendor SDK.
-`agents.py` picks the concrete model with a small factory keyed on the
+`agents/__init__.py` picks the concrete model with a small factory keyed on the
 `PROVIDER` env var:
 
 | `PROVIDER` | Backend | Default model (`LLM_MODEL` override) |
@@ -189,7 +189,7 @@ so a call site meant to work identically on both providers can't express
 small provider-specific addition worth making in `_build_chat_model()` at
 that point, not a default carried for a provider you're not using.
 
-### [6] Dashboard -- `dashboard.py`
+### [6] Dashboard -- `dashboard/`
 
 A **read-only** status page at **http://localhost:8090** (configurable
 via `DASHBOARD_PORT`) -- no new container, no new database, it's a sixth
@@ -261,7 +261,7 @@ docker exec argus-redis redis-cli XRANGE tyk:candidates - + COUNT 5
 | `POSTGRES_HOST` / `PORT` / `USER` / `PASSWORD` / `DB` | *(required unless `DATABASE_URL` set)* | The customer's existing Tyk Pump analytics database |
 | `ANALYTICS_TABLE` | `tyk_analytics` | Table name Tyk Pump writes analytics rows into |
 | `TYK_API_DEFINITIONS_DIR` | *(unset, feature disabled)* | Optional: mounted directory of the customer's Tyk API definition JSON files |
-| `PROVIDER` | `openai` | Which LLM backend `agents.py` uses -- `openai` or `anthropic` |
+| `PROVIDER` | `openai` | Which LLM backend `agents/` uses -- `openai` or `anthropic` |
 | `LLM_MODEL` | *(provider default)* | Override the model within the chosen provider |
 | `OPENAI_API_KEY` | required if `PROVIDER=openai` | |
 | `ANTHROPIC_API_KEY` | required if `PROVIDER=anthropic` | |

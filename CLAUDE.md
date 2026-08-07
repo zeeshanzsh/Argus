@@ -2,10 +2,10 @@
 
 Argus is a monitoring/AI-incident product for Tyk API Gateway. Full
 architecture, env vars, and diagrams live in `README.md`,
-`ARCHITECTURE.md`, `AGENTIC_ARCHITECTURE.md`, and `argus/README.md` --
-read those for how the system works. This file is only the operational
-conventions for working in the repo itself, since those aren't written
-down anywhere else.
+`docs/ARCHITECTURE.md`, `docs/AGENTIC_ARCHITECTURE.md`, and
+`argus/README.md` -- read those for how the system works. This file is
+only the operational conventions for working in the repo itself, since
+those aren't written down anywhere else.
 
 ## Safety
 
@@ -30,7 +30,7 @@ down anywhere else.
   `argus-redis`). `examples/` is a throwaway, self-contained
   Tyk+Postgres+Redis test harness -- not part of the product, safe to
   tear down/rebuild freely.
-- The dashboard (`argus/dashboard.py`) is a 6th asyncio task in the same
+- The dashboard (`argus/dashboard/`) is a 6th asyncio task in the same
   `argus` container, not a separate service.
 - Argus's own Redis (`argus-redis`) is never the same Redis the
   customer's Tyk Gateway uses -- don't conflate the two when reasoning

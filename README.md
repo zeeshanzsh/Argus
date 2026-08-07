@@ -1,133 +1,144 @@
-# Argus — AI Traffic Monitoring for Tyk API Gateway
+<p align="center">
+  <img src="argus/dashboard/images/argus-logo-header.png" alt="Argus" width="360">
+</p>
 
-Argus watches everything flowing through your Tyk Gateway and uses an LLM
-to explain and triage the anomalies that actually matter — not
-everything, on a timer, whether anything happened or not. A streaming
-engine ingests traffic, a rule engine and a statistical detector flag
-what's actually unusual, and only then does an orchestrator gather
-context and call an LLM specialist to explain root cause and recommend a
-fix. Ordinary traffic never reaches the LLM.
+<h1 align="center">AI Traffic Monitoring for Tyk API Gateway</h1>
 
-**How the AI monitoring actually reasons, with diagrams:**
-[`AGENTIC_ARCHITECTURE.md`](AGENTIC_ARCHITECTURE.md).
+## The problem
 
-## Prerequisites
+Something breaks in production. An API starts throwing errors, getting
+hammered by one IP, or someone's guessing passwords against your login
+endpoint. Right now, someone has to *notice* — staring at a dashboard or
+waiting for a customer to complain — then dig through raw logs to work
+out what actually happened and why.
 
-Argus is the monitoring layer, not the gateway — it plugs into
-infrastructure you already run:
+## The solution
 
-- **Tyk Gateway**, with **Tyk Pump**'s SQL backend configured and writing
-  analytics into a **Postgres** table. Argus only needs read access to
-  that table.
-- **Redis** — for Argus's own internal pipeline state. Argus bundles a
-  small dedicated instance by default (nothing to set up), or point it at
-  your own Redis if you'd rather. Either way this is entirely separate
-  from your Tyk Gateway's own Redis — Argus never touches that directly.
-- An API key for **OpenAI** or **Anthropic** (whichever you set
-  `PROVIDER` to).
+Argus watches your Tyk Gateway's traffic in the background. When
+something actually looks wrong, it has an AI investigate and hand you a
+plain-English answer: **what happened, why it happened, and what to do
+about it** — instead of a wall of logs for you to decode yourself.
 
-Don't have a Tyk deployment handy to test against? See
-[`examples/`](examples/) — a throwaway, fully self-contained
-Tyk+Redis+Postgres stack for trying Argus end to end.
+```mermaid
+flowchart LR
+    A["Traffic through<br/>your Tyk Gateway"] --> B{"Argus is<br/>watching"}
+    B -->|"looks normal"| C["...stays quiet.<br/>No noise, no alerts."]
+    B -->|"looks wrong"| D["AI investigates:<br/>what, why, what to do"]
+    D --> E["Dashboard shows one<br/>plain-English incident"]
+```
 
-## Install
+**The important part: ordinary traffic never reaches the AI.** A rule
+engine and a statistical detector filter everything first — the AI is
+only ever called on the handful of things that actually tripped a rule,
+so you get signal, not noise, and you're not paying for an AI call on
+every request.
 
-1. Copy the env template and fill in real values:
+Want the full mechanics — every rule, every threshold, exactly what
+context the AI sees before it answers? [`docs/AGENTIC_ARCHITECTURE.md`](docs/AGENTIC_ARCHITECTURE.md).
 
-   ```sh
-   cp .env.example .env
-   ```
+## See it in action
 
-   At minimum: `POSTGRES_HOST`/`POSTGRES_PORT`/`POSTGRES_USER`/
-   `POSTGRES_PASSWORD`/`POSTGRES_DB` (or a single `DATABASE_URL`) pointing
-   at your Tyk Pump analytics database, `ANALYTICS_TABLE` if it's not
-   named `tyk_analytics`, and `PROVIDER` + the matching `OPENAI_API_KEY`
-   or `ANTHROPIC_API_KEY`.
+<p align="center">
+  <img src="docs/argus-dashboard-demo.gif" alt="Argus dashboard walkthrough: incident tiles and traffic chart, the incident list, an incident expanded to show explanation / root cause / suggested action, and the /policy page for custom rules" width="800">
+</p>
 
-2. Start it:
+Real incidents from a live run: the dashboard's severity tiles and traffic
+chart, the incident list, one incident expanded to show what the AI
+actually produces (explanation, root cause, suggested action), and the
+`/policy` page for defining your own detection rules.
 
-   ```sh
-   docker compose up -d --build
-   ```
+## Before you start
 
-   This brings up two containers:
+Argus is the monitoring layer, not the gateway itself — it plugs into
+infrastructure you already run. You need:
 
-   - `argus-redis` — bundled Redis, internal pipeline state only.
-   - `argus` — the monitoring pipeline (streaming engine, rule engine, ML
-     detector, orchestrator, LLM analyst agents) and the dashboard, on
-     `http://localhost:${DASHBOARD_PORT:-8090}`.
+| You need | Why |
+|---|---|
+| **Tyk Gateway** + **Tyk Pump** writing to **Postgres** | Argus reads the analytics table Pump already fills — nothing to install here, just read access |
+| **Redis** | Argus's own scratch space for its pipeline. Bundled automatically — nothing to set up |
+| An **OpenAI** or **Anthropic** API key | Powers the AI that explains incidents |
 
-No database setup step is needed — Argus only reads from the analytics
-table your existing Tyk Pump already writes to.
+No Tyk deployment to test against yet? [`examples/`](examples/) spins up
+a disposable, self-contained Tyk + Redis + Postgres stack so you can try
+Argus end to end without touching anything real.
 
-## What you get
+## Quick start
 
-Open the dashboard to see traffic volume, rule/detector trip counts, and
-recent incidents — each with **severity**, the **rule** and **API** that
-triggered it, a **root cause**, and a **suggested fix**. Full detail on
-every stage of the pipeline, every tunable threshold, and exactly how an
-LLM agent learns what a rule detected: [`argus/README.md`](argus/README.md).
+```sh
+cp .env.example .env      # fill in your Postgres details + an LLM API key
+docker compose up -d --build
+```
 
-## Correlate against your own Tyk API definitions (optional)
+That's it — two containers come up (`argus-redis`, internal only, and
+`argus`, the pipeline + dashboard). Open
+**http://localhost:8090** and you'll see traffic volume, rule trip
+counts, and — once something actually trips — incidents with a
+**severity**, **root cause**, and a **suggested fix**.
 
-By default Argus's incident context includes traffic metrics, recent
-entries from `deployments.log`, and this repo's own architecture docs —
-but not your API definitions, since Argus doesn't have access to them by
-default. To include the affected API's own Tyk definition in incident
-context, mount a directory of your Tyk API definition JSON files into the
-container and set `TYK_API_DEFINITIONS_DIR` to the mounted path in
-`docker-compose.yml`. Leave it unset to skip this — everything else works
-fine without it.
+Full verification steps, and what to do if nothing shows up:
+[`argus/README.md`](argus/README.md#try-it).
 
-## Recording deployments (optional, improves root-cause accuracy)
+## Project structure
 
-Append a line to `deployments.log` whenever you deploy or change
-something — `<ISO8601 timestamp> | <description>`. The orchestrator
-checks the last 24h of entries when reasoning about an incident, and an
-agent will cite a specific entry when it explains what happened. This is
-a plain file (bind-mounted, not baked into the image) so your own deploy
-tooling can append to it directly.
+```
+TYK_GW/
+├── docker-compose.yml       # the product: two containers, argus-redis + argus
+├── .env.example             # every setting you can configure, documented
+├── deployments.log          # optional: recent deploys, so the AI can cite "this is probably from that"
+│
+├── argus/                   # ← the product itself
+│   ├── README.md            #   full pipeline walkthrough + every env var
+│   ├── streaming.py         #   reads your Postgres analytics table
+│   ├── rules.py             #   fixed threshold rules (auth bursts, 5xx spikes, ...)
+│   ├── ml_detector.py       #   catches statistical outliers the fixed rules miss
+│   ├── policy.py            #   your own custom rules, defined from the dashboard
+│   ├── orchestrator.py      #   gathers context, calls the AI exactly once per flagged event
+│   │
+│   ├── agents/              #   the AI analysts (works with OpenAI or Anthropic)
+│   │   └── __init__.py
+│   │
+│   └── dashboard/           #   the web UI you actually look at
+│       ├── __init__.py
+│       └── images/          #     logo + branding assets
+│
+├── examples/                 # a disposable Tyk+Postgres+Redis stack, for trying Argus risk-free
+│
+└── docs/                     # ← every deep-dive doc (+ media) lives here
+    ├── ARCHITECTURE.md       #   how the pieces connect, in diagrams
+    ├── AGENTIC_ARCHITECTURE.md  # exactly how the AI reasons through an incident
+    ├── policy-admin-guide.pdf   # plain-language guide to writing custom rules
+    └── argus-dashboard-demo.gif # the dashboard walkthrough shown above
+```
 
-## Verify end to end
+**Rule of thumb for where to look:** this file gets you running.
+`argus/README.md` explains what each moving part does and every setting
+you can tune. Everything in `docs/` is for "I want to see the actual data
+flow, with diagrams."
 
-1. **Containers up:**
+## A few things worth knowing
 
-   ```sh
-   docker compose ps
-   ```
+- **Writing your own detection rules?** The `/policy` page in the
+  dashboard lets you define custom rules without touching code — see
+  `docs/policy-admin-guide.pdf` for a plain-language walkthrough with
+  worked examples.
+- **Want the AI to know about your recent deploys?** Append a line to
+  `deployments.log` (`<timestamp> | <what you did>`) whenever you ship —
+  Argus checks the last 24h of entries and will cite a specific one when
+  it explains an incident.
+- **Alerting today is dashboard + logs only** — no Slack/PagerDuty
+  webhook out of the box yet. There's one obvious place to add it
+  (`orchestrator.py`, right after an incident is written) once you're
+  happy with detection quality.
 
-   You should see `argus-redis` and `argus`, both `Up`.
+## Something not working?
 
-2. **Confirm Argus can see your analytics data** — check the dashboard's
-   pipeline-depth tiles, or the logs:
+```sh
+docker compose ps                # both containers should say "Up"
+docker compose logs -f argus     # all pipeline stages log a startup line
+```
 
-   ```sh
-   docker compose logs -f argus
-   ```
-
-   All five pipeline stages log a startup line. On ordinary traffic you
-   should see **nothing further** — that's the point, the LLM is only
-   called when the rule engine or ML detector actually flags something.
-
-3. **If nothing shows up**, confirm Argus resolved your table's column
-   names correctly:
-
-   ```sh
-   psql "$DATABASE_URL" -c '\d '"$ANALYTICS_TABLE"
-   ```
-
-   `argus/db.py` resolves column names defensively across Tyk Pump
-   versions, but if yours differs from what it expects, adjust
-   `FIELD_CANDIDATES` in `argus/db.py`.
-
-## Notes
-
-- **Alerting is dashboard + logs only right now.** The end of
-  `orchestrator.py:run` (right after the incident is written to
-  `tyk:incidents`) is the natural place to add a webhook call — Slack,
-  PagerDuty, your own incident system — once you're happy with detection
-  quality.
-- Full architecture, every env var, and the rule → evidence → LLM data
-  flow: [`ARCHITECTURE.md`](ARCHITECTURE.md),
-  [`AGENTIC_ARCHITECTURE.md`](AGENTIC_ARCHITECTURE.md),
-  [`argus/README.md`](argus/README.md).
+If containers are up but nothing ever shows on the dashboard, Argus is
+probably reading the wrong columns from your analytics table (Tyk Pump's
+column names vary by version) — see the troubleshooting section in
+[`argus/README.md`](argus/README.md#try-it) for the one command that
+checks it.

@@ -51,7 +51,7 @@ def _build_chat_model():
 
 
 _chat_model = _build_chat_model()
-logger.info("agents.py using provider=%s model=%s", PROVIDER, LLM_MODEL or "(provider default)")
+logger.info("agents package using provider=%s model=%s", PROVIDER, LLM_MODEL or "(provider default)")
 
 
 class IncidentReport(BaseModel):

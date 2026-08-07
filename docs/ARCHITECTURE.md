@@ -1,8 +1,8 @@
 # Architecture
 
 This document explains how Argus's own pieces fit together and how it
-connects to a customer's existing Tyk deployment. See `README.md` for
-setup and run instructions, and
+connects to a customer's existing Tyk deployment. See
+[`README.md`](../README.md) for setup and run instructions, and
 [`AGENTIC_ARCHITECTURE.md`](AGENTIC_ARCHITECTURE.md) for how the AI
 reasoning layer actually works.
 
@@ -71,7 +71,7 @@ provider-agnostic (LangChain, `PROVIDER` env var selects OpenAI or
 Anthropic).
 
 Full pipeline diagram, each stage's role, every tunable threshold, and a
-test recipe: **[`argus/README.md`](argus/README.md)**.
+test recipe: **[`argus/README.md`](../argus/README.md)**.
 
 ## Schema note: analytics table column names
 
@@ -102,24 +102,6 @@ match.
 
 ## File map
 
-```
-TYK_GW/
-├── docker-compose.yml          # THE PRODUCT: argus-redis + argus. Nothing else.
-├── .env.example                 # POSTGRES_*, ANALYTICS_TABLE, REDIS_*, PROVIDER, API keys
-├── deployments.log              # bind-mounted -- orchestrator's correlation input
-├── ARCHITECTURE.md              # this file
-├── AGENTIC_ARCHITECTURE.md      # how the AI reasoning layer works, in detail
-├── argus/                       # the product -- see argus/README.md for full detail
-│   ├── db.py                   # column-defensive Postgres reader; DATABASE_URL or discrete POSTGRES_* fields
-│   ├── summarize.py             # raw rows -> per-domain aggregate stats
-│   ├── redis_streams.py         # shared Redis Streams config (tyk:traffic, tyk:candidates, tyk:incidents)
-│   ├── streaming.py             # [1] Postgres -> Redis Stream ingester
-│   ├── rules.py                 # [2] rule engine (threshold-based)
-│   ├── ml_detector.py           # [3] ML detector (EWMA/z-score, novel combos)
-│   ├── orchestrator.py          # [4] gathers context, dispatches to analysts
-│   ├── agents.py                # [5] 3 LLM analyst personas (LangChain, PROVIDER-switchable)
-│   ├── dashboard.py             # [6] read-only status page
-│   └── main.py                  # launches all six stages as concurrent asyncio tasks
-└── examples/                    # NOT part of the product -- self-contained way to try Argus.
-    └── ...                       # see examples/README.md
-```
+Kept in one place to avoid drifting out of sync — see
+[`README.md` → Project structure](../README.md#project-structure) for
+the full annotated tree.

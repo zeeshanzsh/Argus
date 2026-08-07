@@ -44,7 +44,7 @@ TYK_API_DEFINITIONS_DIR = (
     else None
 )
 
-# Bind-mounted by docker-compose.yml (./ARCHITECTURE.md:/app/ARCHITECTURE.md:ro)
+# Bind-mounted by docker-compose.yml (./docs/ARCHITECTURE.md:/app/ARCHITECTURE.md:ro)
 # -- the Docker build context is just argus/, so this file isn't baked
 # into the image; it has to arrive via a volume at runtime instead.
 ARCHITECTURE_DOC = _APP_DIR / "ARCHITECTURE.md"

@@ -71,7 +71,7 @@ Watch `docker compose logs -f argus` (from the repo root) or the
 dashboard at `http://localhost:8090` for the resulting incident. Full
 walkthrough of what happens in between:
 [`../argus/README.md`](../argus/README.md) and
-[`../AGENTIC_ARCHITECTURE.md`](../AGENTIC_ARCHITECTURE.md).
+[`../docs/AGENTIC_ARCHITECTURE.md`](../docs/AGENTIC_ARCHITECTURE.md).
 
 ## Tear down
 
