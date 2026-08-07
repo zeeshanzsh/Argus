@@ -26,16 +26,31 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel
 
-from db import fetch_traffic_buckets
+import policy
+from db import fetch_traffic_buckets, fetch_window
+from ml_detector import MIN_SAMPLES as ML_MIN_SAMPLES
+from ml_detector import NOVEL_COMBO_BASELINE, ZSCORE_THRESHOLD
 from redis_streams import (
     CANDIDATES_STREAM,
     INCIDENTS_STREAM,
     RULE_TRIP_COUNTS_KEY,
     TRAFFIC_STREAM,
     get_redis,
+)
+from rules import (
+    AUTH_FAIL_THRESHOLD,
+    AUTH_FAIL_WINDOW,
+    IP_ABUSE_THRESHOLD,
+    IP_ABUSE_WINDOW,
+    LATENCY_MIN_SAMPLES,
+    LATENCY_MULTIPLIER,
+    RATE_5XX_MIN_SAMPLES,
+    RATE_5XX_THRESHOLD,
+    RATE_5XX_WINDOW,
 )
 
 logger = logging.getLogger("argus.dashboard")
@@ -61,6 +76,77 @@ _APP_DIR = Path(__file__).resolve().parent
 LOGO_PATH = _APP_DIR / "images" / "argus-logo-header.png"
 
 app = FastAPI()
+
+
+# --------------------------------------------------------------- policy --
+
+class CustomRuleIn(BaseModel):
+    id: str
+    category: str
+    field: str
+    op: str
+    value: str
+    window_seconds: int
+    threshold: int
+    api_id: str | None = None
+    enabled: bool = True
+
+
+class ToggleIn(BaseModel):
+    enabled: bool
+    reason: str = ""
+
+
+class BacktestIn(BaseModel):
+    field: str
+    op: str
+    value: str
+    window_seconds: int
+    threshold: int
+    api_id: str | None = None
+    hours: int = 24
+
+
+def _require_admin(token: str | None) -> None:
+    if not policy.admin_enabled():
+        raise HTTPException(status_code=503, detail="policy editing is disabled -- set POLICY_ADMIN_TOKEN to enable it")
+    if not policy.check_admin(token):
+        raise HTTPException(status_code=401, detail="missing or invalid admin token")
+
+
+def _builtin_rules_summary() -> list[dict]:
+    return [
+        {
+            "id": "auth_fail_burst", "category": "security",
+            "description": "401/403 responses for one API",
+            "threshold": AUTH_FAIL_THRESHOLD, "window_seconds": AUTH_FAIL_WINDOW,
+        },
+        {
+            "id": "error_rate_5xx", "category": "error",
+            "description": f"5xx error rate for one API (min {RATE_5XX_MIN_SAMPLES} samples)",
+            "threshold": f"{RATE_5XX_THRESHOLD * 100:.0f}%", "window_seconds": RATE_5XX_WINDOW,
+        },
+        {
+            "id": "ip_abuse", "category": "security",
+            "description": "requests from one IP against one API",
+            "threshold": IP_ABUSE_THRESHOLD, "window_seconds": IP_ABUSE_WINDOW,
+        },
+        {
+            "id": "latency_spike", "category": "traffic",
+            "description": f"latency vs. rolling median (min {LATENCY_MIN_SAMPLES} samples)",
+            "threshold": f"{LATENCY_MULTIPLIER}x median", "window_seconds": None,
+        },
+        {
+            "id": "latency_zscore", "category": "traffic",
+            "description": f"latency z-score vs. EWMA baseline -- ML (min {ML_MIN_SAMPLES} samples)",
+            "threshold": f"z >= {ZSCORE_THRESHOLD}", "window_seconds": None,
+        },
+        {
+            "id": "novel_endpoint_combo", "category": "traffic",
+            "description": f"unseen (method, path) combo -- ML (after {NOVEL_COMBO_BASELINE}-combo baseline)",
+            "threshold": "first sighting", "window_seconds": None,
+        },
+    ]
 
 
 # ---------------------------------------------------------------- data --
@@ -332,7 +418,10 @@ def _render_page(
       </div>
       <p class="subtitle">AI traffic monitoring for Tyk API Gateway &middot; auto-refreshes every 5s (pauses while an incident is expanded)</p>
     </div>
-    <button class="theme-toggle" onclick="argusToggleTheme()" aria-label="Toggle color theme">&#9680;</button>
+    <div class="header-actions">
+      <a class="btn" href="/policy">Policy</a>
+      <button class="theme-toggle" onclick="argusToggleTheme()" aria-label="Toggle color theme">&#9680;</button>
+    </div>
   </header>
 
   <section class="tiles" aria-label="Incidents in the last 24 hours">
@@ -420,6 +509,92 @@ def dashboard() -> str:
 def api_incidents() -> JSONResponse:
     r = get_redis()
     return JSONResponse(_recent_incidents(r, RECENT_INCIDENTS_LIMIT))
+
+
+@app.get("/policy", response_class=HTMLResponse)
+def policy_page() -> str:
+    return _render_policy_page()
+
+
+@app.get("/api/policy/builtin")
+def api_policy_builtin() -> JSONResponse:
+    rules = [{**rule, "max_per_hour": policy.MAX_CANDIDATES_PER_RULE_PER_HOUR} for rule in _builtin_rules_summary()]
+    return JSONResponse(rules)
+
+
+@app.get("/api/policy/custom-rules")
+def api_policy_list_rules(x_argus_admin_token: str | None = Header(None)) -> JSONResponse:
+    _require_admin(x_argus_admin_token)
+    r = get_redis()
+    return JSONResponse(policy.load_custom_rules(r))
+
+
+@app.post("/api/policy/custom-rules")
+def api_policy_create_rule(
+    rule: CustomRuleIn,
+    x_argus_admin_token: str | None = Header(None),
+    x_argus_admin_name: str | None = Header(None),
+) -> JSONResponse:
+    _require_admin(x_argus_admin_token)
+    rule_dict = rule.model_dump()
+    error = policy.validate_rule(rule_dict)
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    r = get_redis()
+    policy.save_custom_rule(r, rule_dict, x_argus_admin_name or "admin")
+    return JSONResponse({"ok": True})
+
+
+@app.delete("/api/policy/custom-rules/{rule_id}")
+def api_policy_delete_rule(
+    rule_id: str,
+    x_argus_admin_token: str | None = Header(None),
+    x_argus_admin_name: str | None = Header(None),
+) -> JSONResponse:
+    _require_admin(x_argus_admin_token)
+    r = get_redis()
+    policy.delete_custom_rule(r, rule_id, x_argus_admin_name or "admin")
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/policy/custom-rules/{rule_id}/toggle")
+def api_policy_toggle_rule(
+    rule_id: str,
+    body: ToggleIn,
+    x_argus_admin_token: str | None = Header(None),
+    x_argus_admin_name: str | None = Header(None),
+) -> JSONResponse:
+    _require_admin(x_argus_admin_token)
+    r = get_redis()
+    if not policy.set_rule_enabled(r, rule_id, body.enabled, x_argus_admin_name or "admin", body.reason):
+        raise HTTPException(status_code=404, detail="rule not found")
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/policy/backtest")
+def api_policy_backtest(body: BacktestIn, x_argus_admin_token: str | None = Header(None)) -> JSONResponse:
+    _require_admin(x_argus_admin_token)
+    probe = body.model_dump()
+    error = policy.validate_rule({**probe, "id": "backtest", "category": "traffic"})
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    hours = max(1, min(body.hours, 72))
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    try:
+        rows = fetch_window(since)
+    except Exception:
+        logger.exception("policy backtest query failed")
+        raise HTTPException(status_code=502, detail="failed to query traffic history")
+    result = policy.backtest_rule(probe, rows)
+    result["sample_window_hours"] = hours
+    return JSONResponse(result)
+
+
+@app.get("/api/policy/audit")
+def api_policy_audit(x_argus_admin_token: str | None = Header(None)) -> JSONResponse:
+    _require_admin(x_argus_admin_token)
+    r = get_redis()
+    return JSONResponse(policy.get_audit_log(r))
 
 
 async def run() -> None:
@@ -515,6 +690,18 @@ _CSS = """
   }
   .brand-logo { height: 40px; width: auto; display: block; }
   .subtitle { color: var(--text-muted); font-size: 0.85rem; margin: 0; }
+  .header-actions { display: flex; align-items: center; gap: 0.6rem; }
+  .btn {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    color: var(--text-primary); padding: 0.45rem 0.9rem; font-size: 0.8rem; font-weight: 600;
+    cursor: pointer; text-decoration: none; display: inline-block;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+  }
+  .btn:hover { color: var(--text-primary); border-color: var(--brand); box-shadow: 0 0 10px var(--brand-dim); }
+  .btn-primary { background: var(--brand); border-color: var(--brand); color: #0b0b0b; }
+  .btn-primary:hover { box-shadow: 0 0 12px var(--brand-glow); }
+  .btn-danger { color: #d03b3b; }
+  .btn-danger:hover { border-color: #d03b3b; box-shadow: 0 0 8px rgba(208,59,59,0.2); }
   .theme-toggle {
     background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
     width: 2.25rem; height: 2.25rem; font-size: 1rem; cursor: pointer; color: var(--text-secondary);
@@ -648,3 +835,282 @@ _CSS = """
   td.num { text-align: right; font-variant-numeric: tabular-nums; }
   td.empty { color: var(--text-muted); text-align: center; padding: 1.2rem; }
 """
+
+# ------------------------------------------------------- /policy page --
+# Built as a plain (non-f) string template + a placeholder .replace(), not
+# an f-string -- the page needs zero server-side data (everything is
+# fetched client-side via the /api/policy/* routes above, gated on the
+# admin token), and the JS below is dense with literal { } that would
+# otherwise all need doubling inside an f-string.
+
+_POLICY_NAV = '<p class="policy-nav"><a href="/">&larr; Dashboard</a></p>'
+
+_POLICY_CSS = """
+  .policy-nav { margin: 0.5rem 0 1.25rem; }
+  .policy-nav a { color: var(--text-muted); font-size: 0.82rem; text-decoration: none; }
+  .policy-nav a:hover { color: var(--brand); }
+
+  .field-row { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: flex-end; margin-bottom: 0.85rem; }
+  .field-row label { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.7rem; color: var(--text-muted); }
+  input, select {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text-primary); padding: 0.4rem 0.55rem; font-size: 0.82rem; font-family: inherit;
+  }
+  input:focus, select:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 2px var(--brand-dim); }
+  .status-line { font-size: 0.78rem; color: var(--text-muted); margin-left: 0.25rem; }
+  #add-form { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+  #backtest-result { font-size: 0.78rem; color: var(--text-secondary); margin-left: 0.5rem; }
+  .disabled-reason { color: var(--text-muted); font-size: 0.7rem; margin-top: 0.2rem; }
+  .gated { opacity: 0.45; pointer-events: none; }
+"""
+
+_POLICY_FIELD_OPTIONS = "".join(f'<option value="{f}">{html.escape(f)}</option>' for f in policy.ALLOWED_FIELDS)
+_POLICY_OP_OPTIONS = "".join(f'<option value="{op}">{html.escape(op)}</option>' for op in policy.ALLOWED_OPS)
+_POLICY_CATEGORY_OPTIONS = "".join(f'<option value="{c}">{html.escape(c)}</option>' for c in policy.ALLOWED_CATEGORIES)
+
+_POLICY_JS = """
+const TOKEN_KEY = 'argusAdminToken';
+const NAME_KEY = 'argusAdminName';
+
+function adminHeaders(json) {
+  const h = {
+    'X-Argus-Admin-Token': localStorage.getItem(TOKEN_KEY) || '',
+    'X-Argus-Admin-Name': localStorage.getItem(NAME_KEY) || '',
+  };
+  if (json) h['Content-Type'] = 'application/json';
+  return h;
+}
+
+function saveAdmin() {
+  localStorage.setItem(TOKEN_KEY, document.getElementById('admin-token').value.trim());
+  localStorage.setItem(NAME_KEY, document.getElementById('admin-name').value.trim());
+  loadCustom();
+  loadAudit();
+}
+
+async function loadBuiltin() {
+  const res = await fetch('/api/policy/builtin');
+  const rows = await res.json();
+  document.querySelector('#builtin-table tbody').innerHTML = rows.map(r => `
+    <tr>
+      <td class="mono">${r.id}</td>
+      <td>${r.category}</td>
+      <td>${r.description}</td>
+      <td class="mono num">${r.threshold}</td>
+      <td class="mono num">${r.window_seconds ?? '—'}</td>
+      <td class="mono num">${r.max_per_hour}/hr</td>
+    </tr>`).join('');
+}
+
+function gate(connected) {
+  document.getElementById('custom-body').classList.toggle('gated', !connected);
+  document.getElementById('audit-body').classList.toggle('gated', !connected);
+}
+
+async function loadCustom() {
+  const status = document.getElementById('admin-status');
+  const res = await fetch('/api/policy/custom-rules', {headers: adminHeaders(false)});
+  if (res.status === 503) { status.textContent = 'Policy editing is disabled -- set POLICY_ADMIN_TOKEN server-side.'; gate(false); return; }
+  if (res.status === 401) { status.textContent = 'Enter the admin token to view or edit custom rules.'; gate(false); return; }
+  status.textContent = 'Connected as ' + (localStorage.getItem(NAME_KEY) || 'admin') + '.';
+  gate(true);
+  const rows = await res.json();
+  document.querySelector('#custom-table tbody').innerHTML = rows.length ? rows.map(customRow).join('') :
+    '<tr><td colspan="7" class="empty">No custom rules yet -- add one below.</td></tr>';
+}
+
+function customRow(r) {
+  const reason = r.enabled ? '' : `<div class="disabled-reason">${r.disabled_reason || ''}</div>`;
+  const dot = r.enabled ? '#0ca30c' : '#d03b3b';
+  const label = r.enabled ? 'Enabled' : 'Disabled';
+  return `<tr>
+    <td class="mono">${r.id}</td>
+    <td>${r.category}</td>
+    <td class="mono">${r.field} ${r.op} ${r.value}${r.api_id ? ' (api: ' + r.api_id + ')' : ''}</td>
+    <td class="mono num">${r.threshold}</td>
+    <td class="mono num">${r.window_seconds}s</td>
+    <td><span class="pill"><span class="dot" style="--dot-color:${dot}"></span>${label}</span>${reason}</td>
+    <td>
+      <button class="btn" onclick="toggleRule('${r.id}', ${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
+      <button class="btn btn-danger" onclick="deleteRule('${r.id}')">Delete</button>
+    </td>
+  </tr>`;
+}
+
+async function toggleRule(id, enabled) {
+  await fetch(`/api/policy/custom-rules/${encodeURIComponent(id)}/toggle`, {
+    method: 'POST', headers: adminHeaders(true),
+    body: JSON.stringify({enabled: enabled, reason: enabled ? '' : 'manually disabled from policy page'}),
+  });
+  loadCustom();
+}
+
+async function deleteRule(id) {
+  if (!confirm('Delete custom rule "' + id + '"?')) return;
+  await fetch(`/api/policy/custom-rules/${encodeURIComponent(id)}`, {method: 'DELETE', headers: adminHeaders(false)});
+  loadCustom();
+}
+
+function formValue() {
+  return {
+    id: document.getElementById('f-id').value.trim(),
+    category: document.getElementById('f-category').value,
+    field: document.getElementById('f-field').value,
+    op: document.getElementById('f-op').value,
+    value: document.getElementById('f-value').value.trim(),
+    window_seconds: parseInt(document.getElementById('f-window').value, 10),
+    threshold: parseInt(document.getElementById('f-threshold').value, 10),
+    api_id: document.getElementById('f-api-id').value.trim() || null,
+  };
+}
+
+async function backtest() {
+  const body = formValue();
+  delete body.id;
+  body.hours = 24;
+  const out = document.getElementById('backtest-result');
+  out.textContent = 'Running...';
+  const res = await fetch('/api/policy/backtest', {method: 'POST', headers: adminHeaders(true), body: JSON.stringify(body)});
+  const data = await res.json();
+  if (!res.ok) { out.textContent = 'Error: ' + data.detail; return; }
+  out.textContent = `Last ${data.sample_window_hours}h: ${data.matched_events} matching events, would have tripped ${data.would_have_tripped} time(s).`;
+}
+
+async function saveRule() {
+  const body = formValue();
+  const res = await fetch('/api/policy/custom-rules', {method: 'POST', headers: adminHeaders(true), body: JSON.stringify(body)});
+  const data = await res.json();
+  if (!res.ok) { alert('Error: ' + data.detail); return; }
+  document.getElementById('add-form').hidden = true;
+  document.getElementById('backtest-result').textContent = '';
+  loadCustom();
+}
+
+function toggleAddForm() {
+  const form = document.getElementById('add-form');
+  form.hidden = !form.hidden;
+}
+
+async function loadAudit() {
+  const res = await fetch('/api/policy/audit', {headers: adminHeaders(false)});
+  if (!res.ok) { document.querySelector('#audit-table tbody').innerHTML = ''; return; }
+  const rows = await res.json();
+  document.querySelector('#audit-table tbody').innerHTML = rows.length ? rows.map(a => `
+    <tr>
+      <td class="mono">${new Date(a.at).toLocaleString()}</td>
+      <td>${a.action}</td>
+      <td class="mono">${a.rule_id}</td>
+      <td>${a.actor}</td>
+    </tr>`).join('') : '<tr><td colspan="4" class="empty">No policy changes yet.</td></tr>';
+}
+
+document.getElementById('admin-token').value = localStorage.getItem(TOKEN_KEY) || '';
+document.getElementById('admin-name').value = localStorage.getItem(NAME_KEY) || '';
+loadBuiltin();
+loadCustom();
+loadAudit();
+"""
+
+_POLICY_PAGE = """<!doctype html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Argus -- Policy</title>
+<style>
+__CSS__
+</style>
+</head>
+<body>
+<div class="scanline"></div>
+<div class="wrap">
+  <header class="page-header">
+    <div class="brand">
+      <div class="brand-badge">
+        <img src="/logo.png" class="brand-logo" alt="Argus -- Observe. Analyze. Protect.">
+      </div>
+      <p class="subtitle">Detection policy -- built-in rule reference, custom rules, and the change audit log</p>
+    </div>
+    <button class="theme-toggle" onclick="argusToggleTheme()" aria-label="Toggle color theme">&#9680;</button>
+  </header>
+  __NAV__
+
+  <section class="card">
+    <h2>Admin access</h2>
+    <div class="field-row">
+      <label>Admin token<input id="admin-token" type="password" placeholder="POLICY_ADMIN_TOKEN"></label>
+      <label>Your name<input id="admin-name" type="text" placeholder="for the audit log"></label>
+      <button class="btn btn-primary" onclick="saveAdmin()">Connect</button>
+      <span id="admin-status" class="status-line">Enter the admin token to view or edit custom rules.</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Built-in rules <span class="h2-sub">fixed detection logic, tunable via env vars -- see argus/README.md</span></h2>
+    <div class="table-wrap">
+      <table id="builtin-table">
+        <thead><tr><th>Rule</th><th>Category</th><th>Matches</th><th class="num-head">Threshold</th><th class="num-head">Window (s)</th><th class="num-head">LLM cap</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card" id="custom-body">
+    <h2>Custom rules <span class="h2-sub">your own thresholds, same shape as the built-ins above</span></h2>
+    <div class="table-wrap">
+      <table id="custom-table">
+        <thead><tr><th>Rule</th><th>Category</th><th>Matches</th><th class="num-head">Threshold</th><th class="num-head">Window</th><th>Status</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p><button class="btn" onclick="toggleAddForm()">+ Add custom rule</button></p>
+    <div id="add-form" hidden>
+      <div class="field-row">
+        <label>Rule ID<input id="f-id" type="text" placeholder="refund_spike"></label>
+        <label>Category<select id="f-category">__CATEGORY_OPTIONS__</select></label>
+        <label>Field<select id="f-field">__FIELD_OPTIONS__</select></label>
+        <label>Operator<select id="f-op">__OP_OPTIONS__</select></label>
+        <label>Value<input id="f-value" type="text" placeholder="/orders/refund"></label>
+      </div>
+      <div class="field-row">
+        <label>Window (seconds)<input id="f-window" type="number" value="300" min="10" max="3600"></label>
+        <label>Threshold<input id="f-threshold" type="number" value="20" min="1" max="10000"></label>
+        <label>API ID (optional)<input id="f-api-id" type="text" placeholder="any API if blank"></label>
+        <button class="btn" onclick="backtest()">Test against last 24h</button>
+        <span id="backtest-result"></span>
+      </div>
+      <button class="btn btn-primary" onclick="saveRule()">Save rule</button>
+    </div>
+  </section>
+
+  <section class="card" id="audit-body">
+    <h2>Audit log <span class="h2-sub">last 50 changes to custom rules, including auto-disables</span></h2>
+    <div class="table-wrap">
+      <table id="audit-table">
+        <thead><tr><th>When</th><th>Action</th><th>Rule</th><th>Actor</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+<script>
+function argusToggleTheme() {
+  const root = document.documentElement;
+  const current = root.getAttribute('data-theme')
+    || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  root.setAttribute('data-theme', current === 'dark' ? 'light' : 'dark');
+}
+__JS__
+</script>
+</body></html>"""
+
+
+def _render_policy_page() -> str:
+    return (
+        _POLICY_PAGE
+        .replace("__CSS__", _CSS + _POLICY_CSS)
+        .replace("__NAV__", _POLICY_NAV)
+        .replace("__CATEGORY_OPTIONS__", _POLICY_CATEGORY_OPTIONS)
+        .replace("__FIELD_OPTIONS__", _POLICY_FIELD_OPTIONS)
+        .replace("__OP_OPTIONS__", _POLICY_OP_OPTIONS)
+        .replace("__JS__", _POLICY_JS)
+    )

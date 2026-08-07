@@ -53,6 +53,13 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
 
+      # /policy page: viewing/editing custom rules and the audit log is
+      # disabled unless this is set. The two rate-cap knobs have sane
+      # defaults and rarely need overriding.
+      POLICY_ADMIN_TOKEN: ${POLICY_ADMIN_TOKEN:-}
+      MAX_CANDIDATES_PER_RULE_PER_HOUR: ${MAX_CANDIDATES_PER_RULE_PER_HOUR:-20}
+      POLICY_AUTO_DISABLE_AFTER_CAPPED_HOURS: ${POLICY_AUTO_DISABLE_AFTER_CAPPED_HOURS:-3}
+
     depends_on:
       - argus-redis
 

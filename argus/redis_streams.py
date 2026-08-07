@@ -24,6 +24,12 @@ CANDIDATES_STREAM = "tyk:candidates"
 INCIDENTS_STREAM = "tyk:incidents"
 RULE_TRIP_COUNTS_KEY = "stats:rule_trips"
 
+# Policy: user-defined custom rules (a Redis hash, rule_id -> JSON) and a
+# capped audit log of every change made to them -- see policy.py.
+CUSTOM_RULES_KEY = "argus:custom_rules"
+POLICY_AUDIT_KEY = "argus:policy_audit"
+POLICY_AUDIT_MAXLEN = 200
+
 # Approximate MAXLEN caps so these streams don't grow unbounded over a
 # long-running deployment -- Redis trims old entries lazily (the `~` /
 # approximate=True behavior), which is cheap.

@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 import redis
 
+import policy
 from redis_streams import (
     CANDIDATES_STREAM,
     CANDIDATES_STREAM_MAXLEN,
@@ -57,6 +58,13 @@ def _window_count(r, key: str, window_seconds: int, member: str, now: float) -> 
 def _emit_candidate(
     r, rule: str, category: str, api_id: str, api_name: str, method: str, path: str, evidence: dict
 ) -> None:
+    # Trip counting is never suppressed -- the dashboard's "Rule / detector
+    # trips" tile should keep climbing during a real storm even if the
+    # rate cap below is holding back further LLM calls for it.
+    r.hincrby(RULE_TRIP_COUNTS_KEY, rule, 1)
+    if not policy.check_rate_cap(r, rule):
+        return
+
     now = datetime.now(timezone.utc)
     r.xadd(
         CANDIDATES_STREAM,
@@ -75,7 +83,6 @@ def _emit_candidate(
         },
         maxlen=CANDIDATES_STREAM_MAXLEN,
     )
-    r.hincrby(RULE_TRIP_COUNTS_KEY, rule, 1)
     logger.warning("[rule:%s] tripped for api_id=%s evidence=%s", rule, api_id, evidence)
 
 
@@ -140,6 +147,26 @@ def _handle_event(r, fields: dict) -> None:
                     r, "latency_spike", "traffic", api_id, api_name, method, path,
                     {"latency_ms": latency, "baseline_median_ms": baseline, "multiplier": LATENCY_MULTIPLIER},
                 )
+
+    # -- custom rules, defined via the /policy dashboard page -- every
+    # built-in rule above is "match an event, count in a rolling window,
+    # trip at a threshold"; a custom rule is just a user-supplied instance
+    # of that same shape, using the same _window_count machinery.
+    for custom in policy.load_custom_rules(r):
+        if not custom.get("enabled", True):
+            continue
+        if custom.get("api_id") and custom["api_id"] != api_id:
+            continue
+        if not policy.matches(fields, custom):
+            continue
+        window_seconds = int(custom["window_seconds"])
+        threshold = int(custom["threshold"])
+        count = _window_count(r, f"rules:custom:{custom['id']}:{api_id or 'any'}", window_seconds, member, now)
+        if count >= threshold:
+            _emit_candidate(
+                r, f"custom:{custom['id']}", custom["category"], api_id, api_name, method, path,
+                {"count": count, "window_seconds": window_seconds, "threshold": threshold, "matched_field": custom["field"]},
+            )
 
 
 async def run() -> None:

@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 
 import redis
 
+import policy
 from redis_streams import (
     CANDIDATES_STREAM,
     CANDIDATES_STREAM_MAXLEN,
@@ -72,6 +73,12 @@ def _update_ewma(r, key: str, value: float) -> tuple[float, float, int]:
 def _emit_candidate(
     r, rule: str, category: str, api_id: str, api_name: str, method: str, path: str, evidence: dict
 ) -> None:
+    # Trip counting is never suppressed by the rate cap below -- see the
+    # matching comment in rules.py._emit_candidate.
+    r.hincrby(RULE_TRIP_COUNTS_KEY, rule, 1)
+    if not policy.check_rate_cap(r, rule):
+        return
+
     now = datetime.now(timezone.utc)
     r.xadd(
         CANDIDATES_STREAM,
@@ -90,7 +97,6 @@ def _emit_candidate(
         },
         maxlen=CANDIDATES_STREAM_MAXLEN,
     )
-    r.hincrby(RULE_TRIP_COUNTS_KEY, rule, 1)
     logger.warning("[ml:%s] flagged for api_id=%s evidence=%s", rule, api_id, evidence)
 
 
