@@ -22,6 +22,7 @@ REDIS_PASSWORD = os.environ.get("REDIS_PASSWORD") or None
 TRAFFIC_STREAM = "tyk:traffic"
 CANDIDATES_STREAM = "tyk:candidates"
 INCIDENTS_STREAM = "tyk:incidents"
+PENDING_APPROVALS_STREAM = "tyk:pending_approvals"
 RULE_TRIP_COUNTS_KEY = "stats:rule_trips"
 
 # Policy: user-defined custom rules (a Redis hash, rule_id -> JSON) and a
@@ -36,6 +37,7 @@ POLICY_AUDIT_MAXLEN = 200
 TRAFFIC_STREAM_MAXLEN = 20_000
 CANDIDATES_STREAM_MAXLEN = 5_000
 INCIDENTS_STREAM_MAXLEN = 2_000
+PENDING_APPROVALS_MAXLEN = 500
 
 _client: redis.Redis | None = None
 

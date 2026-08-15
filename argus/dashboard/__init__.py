@@ -20,8 +20,10 @@ label already names what's plotted).
 """
 
 import html
+import json
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -30,6 +32,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
+import actions
 import policy
 from db import fetch_traffic_buckets, fetch_window
 from ml_detector import MIN_SAMPLES as ML_MIN_SAMPLES
@@ -37,6 +40,7 @@ from ml_detector import NOVEL_COMBO_BASELINE, ZSCORE_THRESHOLD
 from redis_streams import (
     CANDIDATES_STREAM,
     INCIDENTS_STREAM,
+    PENDING_APPROVALS_STREAM,
     RULE_TRIP_COUNTS_KEY,
     TRAFFIC_STREAM,
     get_redis,
@@ -169,6 +173,11 @@ def _rule_trip_counts(r) -> list:
 
 def _recent_incidents(r, limit: int) -> list:
     entries = r.xrevrange(INCIDENTS_STREAM, count=limit)
+    return [{"id": entry_id, **fields} for entry_id, fields in entries]
+
+
+def _pending_approvals(r) -> list:
+    entries = r.xrange(PENDING_APPROVALS_STREAM)
     return [{"id": entry_id, **fields} for entry_id, fields in entries]
 
 
@@ -337,6 +346,172 @@ def _severity_pill(severity: str) -> str:
     )
 
 
+_STATUS_CONFIG: dict[str, tuple[str, str]] = {
+    "approved":      ("&#10003; Approved",    "#0ca30c"),
+    "rejected":      ("&#10007; Rejected",    "#d03b3b"),
+    "ignored_known": ("&#8764; Ignored",      "#6b7280"),
+    "pending":       ("&#9203; Pending",      "#fab219"),
+    "superseded":    ("&#8635; Superseded",   "#8b5cf6"),
+}
+
+
+def _status_pill(status: str) -> str:
+    """Render a coloured HITL-decision badge; returns empty string for auto_logged."""
+    if not status or status == "auto_logged":
+        return ""
+    label, color = _STATUS_CONFIG.get(status, (html.escape(status), "#6b7280"))
+    return (
+        f'<span class="status-pill" style="--status-color:{color}">'
+        f'<span class="status-dot" style="background:{color}"></span>'
+        f'{label}</span>'
+    )
+
+
+def _tyk_enforcement_panel(action_result: str, status: str) -> str:
+    """Parse action_result text and render a structured Tyk Enforcement panel."""
+    if not action_result or status not in ("approved", "rejected", "ignored_known"):
+        return ""
+
+    ar = action_result.lower()
+    esc = html.escape(action_result)
+
+    # ── Detect action type and outcome ───────────────────────────────────────
+    if status == "rejected":
+        return f"""
+              <div class="field field-result tyk-panel tyk-rejected">
+                <span class="field-label">Tyk Enforcement</span>
+                <div class="tyk-status-row">
+                  <span class="tyk-badge tyk-badge-skipped">&#10007; Skipped — incident rejected</span>
+                </div>
+              </div>"""
+
+    if status == "ignored_known":
+        return f"""
+              <div class="field field-result tyk-panel tyk-ignored">
+                <span class="field-label">Tyk Enforcement</span>
+                <div class="tyk-status-row">
+                  <span class="tyk-badge tyk-badge-skipped">&#8764; Skipped — marked as known/ignored</span>
+                </div>
+              </div>"""
+
+    # approved — determine what happened
+    not_configured = "not configured" in ar
+    no_match       = "no automatic action matched" in ar
+    auto_failed    = ("auto-" in ar or "auto " in ar) and "failed" in ar
+    rate_applied   = "rate limit applied" in ar
+    ip_blocked     = "blocked ip" in ar
+    api_disabled   = "disabled api" in ar
+
+    if not_configured:
+        return f"""
+              <div class="field field-result tyk-panel tyk-warn">
+                <span class="field-label">Tyk Enforcement</span>
+                <div class="tyk-status-row">
+                  <span class="tyk-badge tyk-badge-warn">&#9888; Not configured</span>
+                  <span class="tyk-detail">TYK_GW_URL / TYK_GW_SECRET missing — apply the action manually in Tyk.</span>
+                </div>
+              </div>"""
+
+    if no_match:
+        manual = html.escape(action_result.split("—", 1)[-1].strip()) if "—" in action_result else esc
+        return f"""
+              <div class="field field-result tyk-panel tyk-warn">
+                <span class="field-label">Tyk Enforcement</span>
+                <div class="tyk-status-row">
+                  <span class="tyk-badge tyk-badge-warn">&#9888; No auto-action matched</span>
+                  <span class="tyk-detail">{manual}</span>
+                </div>
+              </div>"""
+
+    if auto_failed:
+        err_part = html.escape(action_result.split("—", 1)[-1].strip()) if "—" in action_result else esc
+        return f"""
+              <div class="field field-result tyk-panel tyk-fail">
+                <span class="field-label">Tyk Enforcement</span>
+                <div class="tyk-status-row">
+                  <span class="tyk-badge tyk-badge-fail">&#10007; Action failed</span>
+                  <span class="tyk-detail">{err_part}</span>
+                </div>
+              </div>"""
+
+    if rate_applied:
+        # Extract: "50 requests per 60s"
+        m_rate = re.search(r"(\d+)\s*requests?\s*per\s*(\d+)s", action_result, re.I)
+        # Extract: "Previous limit was X req/Ys"
+        m_prev = re.search(r"previous limit was\s*(\d+)\s*req/\s*(\d+)s", action_result, re.I)
+        # Extract api_id: "on {api_id} via Tyk"
+        m_api  = re.search(r"on\s+(\S+)\s+via tyk", action_result, re.I)
+        hot_reload = "hot-reload triggered" in ar
+
+        rate_str = f"{m_rate.group(1)} req / {m_rate.group(2)}s" if m_rate else "—"
+        prev_str = f"{m_prev.group(1)} req / {m_prev.group(2)}s" if m_prev else "0 req / 0s (none)"
+        api_str  = html.escape(m_api.group(1)) if m_api else "—"
+        reload_badge = (
+            '<span class="tyk-chip tyk-chip-ok">&#10003; Hot-reload done</span>'
+            if hot_reload else
+            '<span class="tyk-chip tyk-chip-warn">&#9888; Reload not confirmed</span>'
+        )
+        return f"""
+              <div class="field field-result tyk-panel tyk-ok">
+                <span class="field-label">Tyk Enforcement</span>
+                <div class="tyk-status-row">
+                  <span class="tyk-badge tyk-badge-ok">&#10003; Rate limit applied</span>
+                  {reload_badge}
+                </div>
+                <div class="tyk-grid">
+                  <div class="tyk-kv"><span class="tyk-k">API</span><span class="tyk-v mono">{api_str}</span></div>
+                  <div class="tyk-kv"><span class="tyk-k">Action type</span><span class="tyk-v">Global rate limit</span></div>
+                  <div class="tyk-kv"><span class="tyk-k">New limit</span><span class="tyk-v tyk-highlight">{rate_str}</span></div>
+                  <div class="tyk-kv"><span class="tyk-k">Previous limit</span><span class="tyk-v tyk-muted">{prev_str}</span></div>
+                </div>
+              </div>"""
+
+    if ip_blocked:
+        m_ip  = re.search(r"blocked ip\s+(\S+)\s+on", action_result, re.I)
+        m_api = re.search(r"on\s+(\S+)\s+via", action_result, re.I)
+        ip_str  = html.escape(m_ip.group(1))  if m_ip  else "—"
+        api_str = html.escape(m_api.group(1)) if m_api else "—"
+        return f"""
+              <div class="field field-result tyk-panel tyk-ok">
+                <span class="field-label">Tyk Enforcement</span>
+                <div class="tyk-status-row">
+                  <span class="tyk-badge tyk-badge-ok">&#10003; IP blocked</span>
+                  <span class="tyk-chip tyk-chip-ok">&#10003; Hot-reload done</span>
+                </div>
+                <div class="tyk-grid">
+                  <div class="tyk-kv"><span class="tyk-k">API</span><span class="tyk-v mono">{api_str}</span></div>
+                  <div class="tyk-kv"><span class="tyk-k">Action type</span><span class="tyk-v">IP blacklist</span></div>
+                  <div class="tyk-kv"><span class="tyk-k">Blocked IP</span><span class="tyk-v tyk-highlight mono">{ip_str}</span></div>
+                </div>
+              </div>"""
+
+    if api_disabled:
+        m_api = re.search(r"disabled api\s+(\S+)\s+via", action_result, re.I)
+        api_str = html.escape(m_api.group(1)) if m_api else "—"
+        return f"""
+              <div class="field field-result tyk-panel tyk-ok">
+                <span class="field-label">Tyk Enforcement</span>
+                <div class="tyk-status-row">
+                  <span class="tyk-badge tyk-badge-ok">&#10003; API disabled</span>
+                  <span class="tyk-chip tyk-chip-ok">&#10003; Hot-reload done</span>
+                </div>
+                <div class="tyk-grid">
+                  <div class="tyk-kv"><span class="tyk-k">API</span><span class="tyk-v mono">{api_str}</span></div>
+                  <div class="tyk-kv"><span class="tyk-k">Action type</span><span class="tyk-v">Disable API (active=false)</span></div>
+                </div>
+              </div>"""
+
+    # Fallback — show raw action_result
+    return f"""
+              <div class="field field-result tyk-panel tyk-ok">
+                <span class="field-label">Tyk Enforcement</span>
+                <div class="tyk-status-row">
+                  <span class="tyk-badge tyk-badge-ok">&#10003; Action executed</span>
+                </div>
+                <p style="margin:0.5rem 0 0; font-size:0.82rem;">{esc}</p>
+              </div>"""
+
+
 def _incident_rows(incidents: list) -> str:
     if not incidents:
         return (
@@ -345,14 +520,32 @@ def _incident_rows(incidents: list) -> str:
         )
     rows = []
     for inc in incidents:
-        title = inc.get("title") or inc.get("explanation") or "Untitled incident"
-        api = inc.get("api_name") or inc.get("api_id") or "—"
-        rule = f"{inc.get('source', '')}/{inc.get('rule', '')}".strip("/") or "—"
+        title    = inc.get("title") or inc.get("explanation") or "Untitled incident"
+        api      = inc.get("api_name") or inc.get("api_id") or "—"
+        rule     = f"{inc.get('source', '')}/{inc.get('rule', '')}".strip("/") or "—"
         endpoint = f"{inc.get('method', '')} {inc.get('path', '')}".strip() or "—"
+        status   = inc.get("status", "")
+        action_result = inc.get("action_result", "")
+
+        # Border accent class driven by HITL decision
+        status_class = {
+            "approved":      "row-approved",
+            "rejected":      "row-rejected",
+            "ignored_known": "row-ignored",
+            "pending":       "row-pending",
+            "superseded":    "row-superseded",
+        }.get(status, "")
+
+        # Tyk Enforcement panel — structured breakdown of what was applied in Tyk
+        action_result_field = _tyk_enforcement_panel(action_result, status)
+
         rows.append(f"""
-          <details class="incident-row">
+          <details class="incident-row {status_class}"
+                   data-severity="{html.escape(inc.get('severity','low'))}"
+                   data-rule="{html.escape(inc.get('rule',''))}">
             <summary>
               {_severity_pill(inc.get("severity", "low"))}
+              {_status_pill(status)}
               <span class="incident-id mono">{html.escape(_incident_id(inc.get("id", "")))}</span>
               <span class="incident-title">{html.escape(title)}</span>
               <span class="incident-meta mono">{html.escape(rule)}</span>
@@ -373,11 +566,175 @@ def _incident_rows(incidents: list) -> str:
               <div class="field field-action">
                 <span class="field-label">Suggested action</span>
                 <p>{html.escape(inc.get("recommended_action") or "—")}</p>
-              </div>
+              </div>{action_result_field}
             </div>
           </details>
         """)
     return "".join(rows)
+
+
+def _filter_bar(incidents: list) -> str:
+    """Render severity + rule filter chips above the incident list."""
+    rules = sorted({inc.get("rule", "") for inc in incidents if inc.get("rule")})
+    sev_options = "".join(
+        f'<button class="filter-chip" data-filter="severity" data-value="{s}" '
+        f'style="--chip-color:{SEVERITY_COLOR[s]}">{SEVERITY_LABEL[s]}</button>'
+        for s in SEVERITY_ORDER
+    )
+    rule_options = "".join(
+        f'<button class="filter-chip" data-filter="rule" data-value="{html.escape(r)}">'
+        f'{html.escape(r)}</button>'
+        for r in rules
+    )
+    return f"""
+    <div class="filter-bar" id="incident-filter-bar">
+      <span class="filter-label">Severity</span>
+      {sev_options}
+      <span class="filter-sep"></span>
+      <span class="filter-label">Rule</span>
+      {rule_options if rule_options else '<span class="filter-empty">—</span>'}
+      <button class="filter-clear" id="filter-clear-btn" style="display:none" onclick="argusFilterClear()">&#10005; Clear</button>
+    </div>"""
+
+
+def _tyk_preview_block(fields: dict) -> str:
+    """Return an expandable before/after code block showing the Tyk change
+    that 'Approve & Execute' will make, computed at page-render time."""
+    import httpx as _httpx
+
+    recommended = fields.get("recommended_action", "")
+    api_id      = fields.get("api_id", "")
+    action_lower = recommended.lower()
+
+    proposed: dict | None = None
+    action_label = ""
+
+    # ── Determine proposed change ────────────────────────────────────────────
+    if re.search(r"rate.?limit|throttl", action_lower) and api_id:
+        per_min = re.search(r"(\d+)\s*req(?:uests?)?\s*(?:per|/)\s*min", action_lower)
+        per_sec = re.search(r"(\d+)\s*req(?:uests?)?\s*(?:per|/)\s*(\d+)\s*s", action_lower)
+        if per_min:
+            rate, per = int(per_min.group(1)), 60
+        elif per_sec:
+            rate, per = int(per_sec.group(1)), int(per_sec.group(2))
+        else:
+            nearby = re.search(r"(\d+)\s*(?:requests?|reqs?|rps)", action_lower)
+            rate = int(nearby.group(1)) if nearby else 50
+            per  = 60
+        proposed     = {"global_rate_limit": {"rate": rate, "per": per}, "disable_rate_limit": False}
+        action_label = f"global_rate_limit → {rate} req / {per}s"
+
+    elif "disable" in action_lower and api_id:
+        proposed     = {"active": False}
+        action_label = "active → false  (API disabled)"
+
+    elif "block" in action_lower:
+        ip_m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", recommended)
+        if ip_m:
+            proposed     = {"blacklisted_ips": [f"<existing...>, {ip_m.group(1)}"],
+                             "enable_ip_blacklisting": True}
+            action_label = f"blacklisted_ips += {ip_m.group(1)}"
+
+    if not proposed or not api_id:
+        return ""
+
+    # ── Fetch current state from Tyk ─────────────────────────────────────────
+    current: dict = {}
+    tyk_url    = getattr(actions, "TYK_GW_URL",    "")
+    tyk_secret = getattr(actions, "TYK_GW_SECRET", "")
+    if tyk_url and tyk_secret:
+        try:
+            resp = _httpx.get(
+                f"{tyk_url}/tyk/apis/{api_id}",
+                headers={"x-tyk-authorization": tyk_secret, "Content-Type": "application/json"},
+                timeout=3,
+            )
+            if resp.status_code == 200:
+                api_def = resp.json()
+                if "global_rate_limit" in proposed:
+                    current = {
+                        "global_rate_limit":  api_def.get("global_rate_limit", {"rate": 0, "per": 0}),
+                        "disable_rate_limit": api_def.get("disable_rate_limit", True),
+                    }
+                elif "active" in proposed:
+                    current = {"active": api_def.get("active", True)}
+                elif "blacklisted_ips" in proposed:
+                    current = {
+                        "blacklisted_ips":        api_def.get("blacklisted_ips", []),
+                        "enable_ip_blacklisting": api_def.get("enable_ip_blacklisting", False),
+                    }
+        except Exception:
+            pass
+
+    before_json  = html.escape(json.dumps(current,   indent=2)) if current else "(could not fetch current Tyk state)"
+    after_json   = html.escape(json.dumps(proposed,  indent=2))
+    action_esc   = html.escape(action_label)
+
+    return f"""
+            <details class="tyk-preview">
+              <summary>
+                <span class="tyk-preview-chevron">&#9654;</span>
+                <span class="tyk-preview-label">Tyk rule change preview</span>
+                <code class="tyk-preview-action">{action_esc}</code>
+              </summary>
+              <div class="tyk-preview-body">
+                <div class="tyk-diff-col">
+                  <div class="tyk-diff-head tyk-diff-head-before">&#9632; Current (before)</div>
+                  <pre class="tyk-code tyk-code-before"><code>{before_json}</code></pre>
+                </div>
+                <div class="tyk-diff-col">
+                  <div class="tyk-diff-head tyk-diff-head-after">&#9654; After approval</div>
+                  <pre class="tyk-code tyk-code-after"><code>{after_json}</code></pre>
+                </div>
+              </div>
+            </details>"""
+
+
+def _approval_section(approvals: list) -> str:
+    if not approvals:
+        return ""
+    count = len(approvals)
+    cards = []
+    for ap in approvals:
+        entry_id = html.escape(ap.get("id", ""))
+        title = ap.get("title") or ap.get("explanation") or "Untitled incident"
+        api = ap.get("api_name") or ap.get("api_id") or "—"
+        rule = f"{ap.get('source', '')}/{ap.get('rule', '')}".strip("/") or "—"
+        cards.append(f"""
+          <div class="approval-card">
+            <div class="approval-header">
+              {_severity_pill(ap.get("severity", "high"))}
+              <span class="approval-title">{html.escape(title)}</span>
+              <span class="approval-meta mono">{html.escape(rule)} &middot; {html.escape(api)} &middot; {html.escape(_relative_time(ap.get("triggered_at", "")))}</span>
+            </div>
+            <div class="approval-body">
+              <div class="field field-explanation">
+                <span class="field-label">Explanation</span>
+                <p>{html.escape(ap.get("explanation") or "—")}</p>
+              </div>
+              <div class="field field-cause">
+                <span class="field-label">Root cause</span>
+                <p>{html.escape(ap.get("root_cause") or "—")}</p>
+              </div>
+              <div class="field field-action">
+                <span class="field-label">Recommended action</span>
+                <p>{html.escape(ap.get("recommended_action") or "—")}</p>
+              </div>
+            </div>
+            {_tyk_preview_block(ap)}
+            <div class="approval-actions">
+              <button class="btn btn-approve" onclick="hitlAction('{entry_id}', 'approve')">&#10003; Approve &amp; Execute</button>
+              <button class="btn btn-reject"  onclick="hitlAction('{entry_id}', 'reject')">&#10007; Reject</button>
+              <button class="btn btn-ignore"  onclick="hitlAction('{entry_id}', 'ignore')">&#8764; Ignore (Known)</button>
+            </div>
+          </div>
+        """)
+    return f"""
+      <section class="card hitl-card">
+        <h2 class="hitl-heading">&#9888; Pending Approvals <span class="hitl-count">{count}</span></h2>
+        <div class="approval-list">{''.join(cards)}</div>
+      </section>
+    """
 
 
 def _rule_trip_rows(rule_counts: list) -> str:
@@ -399,6 +756,7 @@ def _render_page(
     traffic_series: list,
     rule_counts: list,
     incidents: list,
+    approvals: list,
 ) -> str:
     total_24h = sum(severity_counts.values())
 
@@ -443,10 +801,16 @@ def _render_page(
     {_render_traffic_chart(traffic_series)}
   </section>
 
+  {_approval_section(approvals)}
+
   <section class="card">
     <h2>Incidents</h2>
-    <div class="incident-list">
+    {_filter_bar(incidents)}
+    <div class="incident-list" id="incident-list">
       {_incident_rows(incidents)}
+    </div>
+    <div class="filter-no-results" id="filter-no-results" style="display:none">
+      No incidents match the selected filters.
     </div>
   </section>
 
@@ -469,6 +833,7 @@ def _render_page(
             <tr><td class="mono">tyk:traffic</td><td class="mono num">{traffic_depth}</td></tr>
             <tr><td class="mono">tyk:candidates</td><td class="mono num">{candidates_depth}</td></tr>
             <tr><td class="mono">tyk:incidents</td><td class="mono num">{incidents_depth}</td></tr>
+            <tr><td class="mono">tyk:pending_approvals</td><td class="mono num">{len(approvals)}</td></tr>
           </tbody>
         </table>
       </div>
@@ -483,9 +848,65 @@ function argusToggleTheme() {{
   root.setAttribute('data-theme', current === 'dark' ? 'light' : 'dark');
 }}
 setInterval(function() {{
-  if (document.querySelector('.incident-row[open]')) return;
+  if (document.querySelector('details[open]')) return;
   window.location.reload();
 }}, 5000);
+// ── Incident filtering ──────────────────────────────────────────────────────
+const _FILTER_KEY = 'argusFilters';
+let _activeFilters = {{}};
+
+function argusFilterApply() {{
+  const rows  = document.querySelectorAll('#incident-list .incident-row');
+  const clear = document.getElementById('filter-clear-btn');
+  const noRes = document.getElementById('filter-no-results');
+  const hasFilter = Object.keys(_activeFilters).length > 0;
+  let visible = 0;
+  rows.forEach(row => {{
+    const sevMatch  = !_activeFilters.severity || row.dataset.severity === _activeFilters.severity;
+    const ruleMatch = !_activeFilters.rule     || row.dataset.rule     === _activeFilters.rule;
+    const show = sevMatch && ruleMatch;
+    row.style.display = show ? '' : 'none';
+    if (show) visible++;
+  }});
+  if (clear)  clear.style.display  = hasFilter ? '' : 'none';
+  if (noRes)  noRes.style.display  = (visible === 0 && hasFilter) ? '' : 'none';
+  // highlight active chips
+  document.querySelectorAll('.filter-chip').forEach(btn => {{
+    const active = _activeFilters[btn.dataset.filter] === btn.dataset.value;
+    btn.classList.toggle('filter-chip-active', active);
+  }});
+  sessionStorage.setItem(_FILTER_KEY, JSON.stringify(_activeFilters));
+}}
+
+function argusFilterToggle(btn) {{
+  const f = btn.dataset.filter, v = btn.dataset.value;
+  if (_activeFilters[f] === v) {{ delete _activeFilters[f]; }}
+  else {{ _activeFilters[f] = v; }}
+  argusFilterApply();
+}}
+
+function argusFilterClear() {{
+  _activeFilters = {{}};
+  argusFilterApply();
+}}
+
+// Restore filters from sessionStorage after auto-refresh
+(function() {{
+  try {{ _activeFilters = JSON.parse(sessionStorage.getItem(_FILTER_KEY) || '{{}}'); }} catch(e) {{ _activeFilters = {{}}; }}
+  document.querySelectorAll('.filter-chip').forEach(btn => {{
+    btn.onclick = () => argusFilterToggle(btn);
+  }});
+  argusFilterApply();
+}})();
+// ────────────────────────────────────────────────────────────────────────────
+
+async function hitlAction(entryId, action) {{
+  const labels = {{approve: 'Approve & Execute', reject: 'Reject', ignore: 'Ignore (Known)'}};
+  if (!confirm(labels[action] + ' this incident?')) return;
+  const res = await fetch('/api/approvals/' + encodeURIComponent(entryId) + '/' + action, {{method: 'POST'}});
+  if (res.ok) {{ window.location.reload(); }}
+  else {{ alert('Action failed: ' + await res.text()); }}
+}}
 </script>
 </body></html>"""
 
@@ -523,6 +944,7 @@ def dashboard() -> str:
         _traffic_series(TRAFFIC_WINDOW_MINUTES, TRAFFIC_BUCKET_SECONDS),
         _rule_trip_counts(r),
         _recent_incidents(r, RECENT_INCIDENTS_LIMIT),
+        _pending_approvals(r),
     )
 
 
@@ -530,6 +952,81 @@ def dashboard() -> str:
 def api_incidents() -> JSONResponse:
     r = get_redis()
     return JSONResponse(_recent_incidents(r, RECENT_INCIDENTS_LIMIT))
+
+
+@app.get("/api/approvals")
+def api_approvals() -> JSONResponse:
+    r = get_redis()
+    return JSONResponse(_pending_approvals(r))
+
+
+def _resolve_approval(entry_id: str, status: str, action_result: str) -> None:
+    """Move a pending approval to tyk:incidents with a decision status,
+    then remove it from tyk:pending_approvals."""
+    r = get_redis()
+    entries = r.xrange(PENDING_APPROVALS_STREAM, min=entry_id, max=entry_id, count=1)
+    if not entries:
+        raise HTTPException(status_code=404, detail="pending approval not found")
+    _, fields = entries[0]
+    r.xadd(
+        INCIDENTS_STREAM,
+        {**fields, "status": status, "action_result": action_result},
+        maxlen=2_000,
+    )
+    r.xdel(PENDING_APPROVALS_STREAM, entry_id)
+    policy.record_audit(
+        r,
+        action=f"hitl_{status}",
+        rule_id=fields.get("rule", "unknown"),
+        before={"entry_id": entry_id, "title": fields.get("title", "")},
+        after={"status": status, "action_result": action_result},
+        actor="operator",
+    )
+    logger.warning(
+        "HITL %s [%s] api=%s -- %s | action: %s",
+        status.upper(), fields.get("rule", "?"), fields.get("api_id", "?"),
+        fields.get("title", "?"), action_result,
+    )
+
+
+@app.post("/api/approvals/{entry_id}/approve")
+def api_approve(entry_id: str) -> JSONResponse:
+    r = get_redis()
+    entries = r.xrange(PENDING_APPROVALS_STREAM, min=entry_id, max=entry_id, count=1)
+    if not entries:
+        raise HTTPException(status_code=404, detail="pending approval not found")
+    _, fields = entries[0]
+    action_result = actions.execute_recommended(fields)
+    _resolve_approval(entry_id, "approved", action_result)
+
+    # Auto-supersede any remaining pending incidents with the same api_id + rule
+    approved_api = fields.get("api_id", "")
+    approved_rule = fields.get("rule", "")
+    if approved_api and approved_rule:
+        for sid, sf in r.xrange(PENDING_APPROVALS_STREAM, count=200):
+            if sf.get("api_id") == approved_api and sf.get("rule") == approved_rule:
+                try:
+                    _resolve_approval(
+                        sid, "superseded",
+                        f"Superseded — a newer {approved_rule} incident on {approved_api} "
+                        f"was approved and the Tyk action was already executed.",
+                    )
+                except Exception:
+                    pass
+
+    return JSONResponse({"ok": True, "action_result": action_result})
+
+
+@app.post("/api/approvals/{entry_id}/reject")
+def api_reject(entry_id: str) -> JSONResponse:
+    _resolve_approval(entry_id, "rejected", "Operator rejected — false positive, no action taken")
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/approvals/{entry_id}/ignore")
+def api_ignore(entry_id: str) -> JSONResponse:
+    _resolve_approval(entry_id, "ignored_known", "Operator acknowledged — real incident, standing down by choice")
+    return JSONResponse({"ok": True})
 
 
 @app.get("/policy", response_class=HTMLResponse)
@@ -786,6 +1283,41 @@ _CSS = """
   .traffic-chart .axis-label { fill: var(--text-muted); font-size: 9px; font-family: system-ui, sans-serif; }
   .chart-empty { color: var(--text-muted); font-size: 0.85rem; padding: 2.5rem 0; text-align: center; }
 
+  /* -- incident filter bar -- */
+  .filter-bar {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem;
+    margin-bottom: 0.85rem; padding: 0.6rem 0.75rem;
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .filter-label {
+    font-size: 0.66rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.05em; color: var(--text-muted); flex-shrink: 0;
+  }
+  .filter-sep { width: 1px; height: 1.1rem; background: var(--border); margin: 0 0.25rem; flex-shrink: 0; }
+  .filter-chip {
+    display: inline-flex; align-items: center; gap: 0.3rem;
+    padding: 0.2rem 0.65rem; border-radius: 999px; cursor: pointer;
+    font-size: 0.73rem; font-weight: 600;
+    border: 1px solid color-mix(in srgb, var(--chip-color, var(--text-muted)) 40%, transparent);
+    background: color-mix(in srgb, var(--chip-color, var(--text-muted)) 10%, transparent);
+    color: var(--chip-color, var(--text-muted));
+    transition: background 0.12s, box-shadow 0.12s;
+  }
+  .filter-chip:hover { background: color-mix(in srgb, var(--chip-color, var(--text-muted)) 20%, transparent); }
+  .filter-chip-active {
+    background: color-mix(in srgb, var(--chip-color, var(--text-muted)) 25%, transparent) !important;
+    box-shadow: 0 0 0 2px var(--chip-color, var(--text-muted));
+  }
+  .filter-clear {
+    margin-left: auto; font-size: 0.72rem; font-weight: 600; cursor: pointer;
+    background: none; border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text-muted); padding: 0.18rem 0.55rem;
+  }
+  .filter-clear:hover { border-color: #d03b3b; color: #d03b3b; }
+  .filter-empty { font-size: 0.75rem; color: var(--text-muted); }
+  .filter-no-results { color: var(--text-muted); font-size: 0.85rem; padding: 1.25rem 0; text-align: center; }
+
   /* -- incident rows: horizontal, click a row to expand full detail -- */
   .incident-list { display: flex; flex-direction: column; gap: 0.5rem; }
   .incident-row {
@@ -834,6 +1366,125 @@ _CSS = """
   .field p { margin: 0; font-size: 0.82rem; color: var(--text-primary); line-height: 1.55; }
   .empty-state { color: var(--text-muted); font-size: 0.85rem; padding: 1.5rem 0; text-align: center; }
 
+  /* -- HITL decision status pill -- */
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 0.35rem;
+    border: 1px solid var(--status-color); border-radius: 999px;
+    padding: 0.15rem 0.6rem 0.15rem 0.45rem;
+    font-size: 0.72rem; font-weight: 700; color: var(--status-color);
+    white-space: nowrap; flex-shrink: 0; background: transparent;
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--status-color) 20%, transparent);
+  }
+  .status-dot {
+    width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
+  }
+
+  /* -- per-row left-border accent based on HITL decision -- */
+  .incident-row.row-approved   { border-left: 3px solid #0ca30c; }
+  .incident-row.row-rejected   { border-left: 3px solid #d03b3b; }
+  .incident-row.row-ignored    { border-left: 3px solid #6b7280; }
+  .incident-row.row-pending    { border-left: 3px solid #fab219; }
+  .incident-row.row-superseded { border-left: 3px solid #8b5cf6; }
+
+  /* -- Tyk enforcement panel (full-width, below the 3 detail fields) -- */
+  .field-result { grid-column: 1 / -1; }
+  .tyk-panel { --field-accent: #4f8ef7; }
+  .tyk-ok    { --field-accent: #0ca30c; }
+  .tyk-fail  { --field-accent: #d03b3b; }
+  .tyk-warn  { --field-accent: #fab219; }
+  .tyk-rejected { --field-accent: #d03b3b; }
+  .tyk-ignored  { --field-accent: #6b7280; }
+
+  .tyk-status-row {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem;
+    margin: 0.4rem 0 0.65rem;
+  }
+  .tyk-badge {
+    display: inline-flex; align-items: center; gap: 0.3rem;
+    padding: 0.2rem 0.7rem; border-radius: 999px;
+    font-size: 0.74rem; font-weight: 700; letter-spacing: 0.02em;
+  }
+  .tyk-badge-ok      { background: #0ca30c22; color: #0ca30c; border: 1px solid #0ca30c55; }
+  .tyk-badge-fail    { background: #d03b3b22; color: #d03b3b; border: 1px solid #d03b3b55; }
+  .tyk-badge-warn    { background: #fab21922; color: #c98a00; border: 1px solid #fab21955; }
+  .tyk-badge-skipped { background: #6b728022; color: #6b7280; border: 1px solid #6b728055; }
+
+  .tyk-chip {
+    display: inline-flex; align-items: center; gap: 0.25rem;
+    padding: 0.15rem 0.55rem; border-radius: 6px;
+    font-size: 0.70rem; font-weight: 600;
+  }
+  .tyk-chip-ok   { background: #0ca30c18; color: #0ca30c; }
+  .tyk-chip-warn { background: #fab21918; color: #c98a00; }
+
+  .tyk-grid {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.5rem 1rem;
+    margin-top: 0.2rem;
+  }
+  .tyk-kv { display: flex; flex-direction: column; gap: 0.15rem; }
+  .tyk-k {
+    font-size: 0.63rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.05em; color: var(--text-muted);
+  }
+  .tyk-v { font-size: 0.82rem; color: var(--text-primary); }
+  .tyk-v.mono { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 0.76rem; }
+  .tyk-highlight { color: #0ca30c; font-weight: 700; }
+  .tyk-muted     { color: var(--text-muted); }
+
+  @media (max-width: 900px) {
+    .tyk-grid { grid-template-columns: repeat(2, 1fr); }
+  }
+
+  /* -- Tyk rule-change preview (expandable before/after diff in HITL cards) -- */
+  .tyk-preview {
+    border: 1px solid var(--border); border-radius: 8px;
+    margin: 0.75rem 0 0.25rem; overflow: hidden;
+  }
+  .tyk-preview > summary {
+    display: flex; align-items: center; gap: 0.6rem;
+    padding: 0.55rem 0.85rem; cursor: pointer; list-style: none;
+    background: var(--surface-2); font-size: 0.8rem; user-select: none;
+  }
+  .tyk-preview > summary::-webkit-details-marker { display: none; }
+  .tyk-preview > summary::marker { content: ""; }
+  .tyk-preview > summary:hover { background: var(--surface); }
+  .tyk-preview-chevron {
+    font-size: 0.6rem; color: var(--text-muted);
+    transition: transform 0.15s ease; flex-shrink: 0;
+  }
+  .tyk-preview[open] .tyk-preview-chevron { transform: rotate(90deg); }
+  .tyk-preview-label { font-weight: 700; color: var(--text-primary); flex-shrink: 0; }
+  .tyk-preview-action {
+    font-family: ui-monospace, "SF Mono", Consolas, monospace;
+    font-size: 0.75rem; color: #0ca30c;
+    background: #0ca30c14; border: 1px solid #0ca30c33;
+    border-radius: 4px; padding: 0.1rem 0.45rem;
+  }
+  .tyk-preview-body {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 0;
+    border-top: 1px solid var(--border);
+  }
+  .tyk-diff-col { display: flex; flex-direction: column; }
+  .tyk-diff-col:first-child { border-right: 1px solid var(--border); }
+  .tyk-diff-head {
+    font-size: 0.68rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.05em; padding: 0.3rem 0.75rem;
+  }
+  .tyk-diff-head-before { background: #d03b3b18; color: #d03b3b; }
+  .tyk-diff-head-after  { background: #0ca30c18; color: #0ca30c; }
+  .tyk-code {
+    margin: 0; padding: 0.65rem 0.85rem; font-size: 0.78rem;
+    font-family: ui-monospace, "SF Mono", Consolas, monospace;
+    line-height: 1.55; white-space: pre-wrap; word-break: break-all;
+    flex: 1;
+  }
+  .tyk-code-before { background: #d03b3b0a; color: var(--text-primary); }
+  .tyk-code-after  { background: #0ca30c0a; color: var(--text-primary); }
+  @media (max-width: 700px) {
+    .tyk-preview-body { grid-template-columns: 1fr; }
+    .tyk-diff-col:first-child { border-right: none; border-bottom: 1px solid var(--border); }
+  }
+
   @media (max-width: 900px) {
     .incident-body { grid-template-columns: 1fr; }
   }
@@ -855,6 +1506,48 @@ _CSS = """
   td.mono { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 0.78rem; }
   td.num { text-align: right; font-variant-numeric: tabular-nums; }
   td.empty { color: var(--text-muted); text-align: center; padding: 1.2rem; }
+
+  /* -- HITL pending approvals section -- */
+  .hitl-card {
+    border-color: #ec835a;
+    box-shadow: 0 0 0 1px rgba(236,131,90,0.15), 0 0 20px rgba(236,131,90,0.08);
+  }
+  .hitl-heading { color: #ec835a; }
+  .hitl-count {
+    display: inline-flex; align-items: center; justify-content: center;
+    background: #ec835a; color: #fff; border-radius: 999px;
+    font-size: 0.7rem; font-weight: 700; padding: 0.1rem 0.5rem; margin-left: 0.4rem;
+    vertical-align: middle;
+  }
+  .approval-list { display: flex; flex-direction: column; gap: 1rem; }
+  .approval-card {
+    border: 1px solid rgba(236,131,90,0.35); border-radius: 10px;
+    background: var(--surface); overflow: hidden;
+  }
+  .approval-header {
+    display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;
+    padding: 0.75rem 1rem; border-bottom: 1px solid var(--border);
+  }
+  .approval-title {
+    flex: 1 1 auto; font-weight: 600; font-size: 0.84rem; color: var(--text-primary);
+    min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .approval-meta { font-size: 0.72rem; color: var(--text-muted); white-space: nowrap; }
+  .approval-body {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.75rem;
+    padding: 0.9rem; background: var(--surface-2);
+  }
+  @media (max-width: 900px) { .approval-body { grid-template-columns: 1fr; } }
+  .approval-actions {
+    display: flex; gap: 0.6rem; padding: 0.75rem 1rem;
+    border-top: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .btn-approve { background: #0ca30c; border-color: #0ca30c; color: #fff; font-weight: 600; }
+  .btn-approve:hover { box-shadow: 0 0 10px rgba(12,163,12,0.35); border-color: #0ca30c; color: #fff; }
+  .btn-reject { color: #d03b3b; }
+  .btn-reject:hover { border-color: #d03b3b; box-shadow: 0 0 8px rgba(208,59,59,0.2); }
+  .btn-ignore { color: var(--text-secondary); }
+  .btn-ignore:hover { border-color: var(--text-muted); }
 """
 
 # ------------------------------------------------------- /policy page --
