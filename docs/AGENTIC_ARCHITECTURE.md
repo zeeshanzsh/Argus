@@ -285,6 +285,207 @@ plainly when the evidence doesn't support a definitive cause.
 
 ---
 
+## HITL (Human-in-the-Loop) & Tyk Gateway Enforcement
+
+*Steps 6–11: what happens after the LLM produces the `IncidentReport`.*
+
+The LLM's job ends at Step 5. Everything from Step 6 onward is
+deterministic code — no further LLM calls, no inference. The operator's
+decision is the only judgement point in this half of the pipeline.
+
+### Step 6 — Severity routing: HITL queue vs auto-log
+
+`orchestrator.py` checks the `severity` field of the returned
+`IncidentReport` against `HITL_SEVERITIES` (default: `high`, `critical`,
+configurable via env var):
+
+```
+severity = "critical" or "high"
+    │
+    ├─ YES → XADD tyk:pending_approvals   ← status="pending", awaits human
+    │         (title, severity, explanation, root_cause,
+    │          recommended_action, api_id, rule, triggered_at)
+    │
+    └─ NO  → XADD tyk:incidents           ← status="auto_logged", no HITL
+              (same fields + action_result="")
+```
+
+`medium` and `low` incidents are written directly to `tyk:incidents` and
+appear on the dashboard immediately with no action buttons.
+
+### Step 7 — Dashboard: HITL approval card with rule-change preview
+
+On every page render, `dashboard/__init__.py:_pending_approvals()` reads
+all entries from `tyk:pending_approvals`. For each one, the dashboard
+renders an **approval card** containing:
+
+- Severity pill + title + rule + api + age
+- Explanation, root cause, and recommended action (all from the LLM)
+- **Tyk rule change preview** — an expandable `<details>` block computed
+  at render time (no LLM involved):
+  - Calls `GET /tyk/apis/{api_id}` on the Tyk Admin API to read the
+    **current** gateway config for that API
+  - Parses `recommended_action` text with regex to determine the proposed
+    change (e.g. `rate-limit → 30 req/60s`)
+  - Renders a side-by-side **Before / After approval** JSON diff so the
+    operator can see exactly what will change in Tyk before clicking anything
+- Three action buttons: **Approve & Execute**, **Reject**, **Ignore (Known)**
+
+The auto-refresh pauses whenever any `<details>` element is open, so
+the operator can read and expand the diff without the page reloading.
+
+### Step 8 — Operator decision
+
+The operator clicks one of three buttons; each calls a different
+`dashboard` API endpoint:
+
+| Button | Endpoint | Status written |
+|---|---|---|
+| Approve & Execute | `POST /api/approvals/{id}/approve` | `approved` |
+| Reject | `POST /api/approvals/{id}/reject` | `rejected` |
+| Ignore (Known) | `POST /api/approvals/{id}/ignore` | `ignored_known` |
+
+All three paths call `_resolve_approval(entry_id, status, action_result)`
+which atomically:
+1. Reads the entry from `tyk:pending_approvals`
+2. Writes it to `tyk:incidents` with the decision status and action result
+3. Deletes it from `tyk:pending_approvals`
+4. Writes an audit record via `policy.record_audit()`
+
+**Reject** and **Ignore** write a fixed string as `action_result` and
+stop here. Only **Approve** continues to Step 9.
+
+### Step 9 — `execute_recommended()`: regex dispatch in `actions.py`
+
+`actions.execute_recommended(fields)` receives the incident fields dict
+and reads the LLM-generated `recommended_action` string. It uses regex
+to detect intent and extract parameters — **no second LLM call**:
+
+```python
+# Rate-limit dispatch (example)
+if re.search(r"rate.?limit|throttl", action_lower) and api_id:
+    # extract rate/per from text: "30 req/60s", "50 requests per minute", etc.
+    → calls rate_limit(api_id, rate=30, per=60)
+
+# IP block dispatch
+elif re.search(r"block.*ip|ip.*block", action_lower):
+    ip = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", recommended)
+    → calls block_ip(api_id, ip)
+
+# Disable API dispatch
+elif re.search(r"disable.*api|api.*disable", action_lower):
+    → calls disable_api(api_id)
+
+# No match
+else:
+    → returns manual instruction string (no Tyk call)
+```
+
+The regex is intentionally broad — the LLM's natural-language output
+varies ("rate-limit", "throttle", "apply a rate limit") and the regex
+covers common phrasings rather than requiring an exact string.
+
+### Step 10 — Tyk Admin API enforcement + hot-reload
+
+Each `actions.py` function makes two Tyk Admin API calls:
+
+**`rate_limit(api_id, rate, per)`**
+```
+GET  /tyk/apis/{api_id}                  ← read current definition
+     mutate: global_rate_limit = {rate, per}
+             disable_rate_limit = false
+PUT  /tyk/apis/{api_id}                  ← write updated definition
+GET  /tyk/reload/group                   ← hot-reload (no restart)
+```
+
+**`block_ip(api_id, ip)`**
+```
+GET  /tyk/apis/{api_id}
+     mutate: blacklisted_ips += [ip]
+             enable_ip_blacklisting = true
+PUT  /tyk/apis/{api_id}
+GET  /tyk/reload/group
+```
+
+**`disable_api(api_id)`**
+```
+GET  /tyk/apis/{api_id}
+     mutate: active = false
+PUT  /tyk/apis/{api_id}
+GET  /tyk/reload/group
+```
+
+All three functions read the complete current API definition before
+mutating it, so no other fields are overwritten. The hot-reload call
+(`/tyk/reload/group`) makes the change live immediately — no gateway
+restart required.
+
+The return value is a plain-English `action_result` string (e.g.
+`"Rate limit applied on employee-api via Tyk Gateway: 30 requests per
+60s (global). Previous limit was 0 req/0s. Hot-reload triggered."`)
+which is stored in `tyk:incidents` and displayed in the dashboard's
+**Tyk Enforcement** panel.
+
+### Step 11 — Auto-supersede: similar pending incidents resolved
+
+After a successful approval, `api_approve()` scans the remaining entries
+in `tyk:pending_approvals` for entries with the same `api_id` **and**
+`rule`. Each match is resolved via `_resolve_approval()` with
+`status="superseded"` and an `action_result` explaining that a newer
+incident of the same type was already actioned. This prevents the queue
+from accumulating stale cards for incidents whose root cause has already
+been addressed.
+
+### Complete sequence: Steps 6–11
+
+```mermaid
+sequenceDiagram
+    participant OR as orchestrator.py
+    participant PA as Redis Stream<br/>tyk:pending_approvals
+    participant INC as Redis Stream<br/>tyk:incidents
+    participant DB as dashboard/__init__.py
+    participant OP as Operator (browser)
+    participant ACT as actions.py
+    participant TYK as Tyk Admin API<br/>:8080/tyk
+
+    OR->>PA: XADD {incident fields, status=pending}
+    OR->>INC: XADD {same fields} (for severity count tile)
+
+    DB->>PA: XRANGE (every page render)
+    DB->>TYK: GET /tyk/apis/{api_id} (rule-change preview)
+    DB-->>OP: approval card + before/after JSON diff
+
+    OP->>DB: POST /api/approvals/{id}/approve
+    DB->>ACT: execute_recommended(fields)
+    ACT->>TYK: GET /tyk/apis/{api_id}
+    ACT->>TYK: PUT /tyk/apis/{api_id}  (mutated definition)
+    ACT->>TYK: GET /tyk/reload/group
+    ACT-->>DB: action_result string
+    DB->>INC: XADD {fields, status=approved, action_result}
+    DB->>PA: XDEL entry_id
+    DB->>PA: XRANGE (scan for same api_id+rule)
+    DB->>INC: XADD {similar incidents, status=superseded}
+    DB->>PA: XDEL (superseded entry ids)
+    DB-->>OP: page reload → Tyk Enforcement panel shown
+```
+
+### What the dashboard shows after approval
+
+The expanded incident row renders a **Tyk Enforcement** panel that
+parses `action_result` and displays:
+
+| Outcome | Badge | Details shown |
+|---|---|---|
+| Rate limit applied | ✓ Rate limit applied (green) | API, action type, new limit, previous limit, hot-reload status |
+| IP blocked | ✓ IP blocked (green) | API, action type, blocked IP |
+| API disabled | ✓ API disabled (green) | API, action type |
+| Action failed | ✗ Action failed (red) | Error message, manual instruction |
+| No match | ⚠ No auto-action matched (amber) | Manual instruction from LLM |
+| Rejected | ✗ Skipped (grey) | "Incident rejected" |
+| Superseded | ↺ Superseded (purple) | Which newer incident actioned it |
+
+---
+
 ## Glossary
 
 | Term | Meaning |

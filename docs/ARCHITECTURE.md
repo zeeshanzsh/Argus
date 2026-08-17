@@ -9,19 +9,30 @@ reasoning layer actually works.
 ## Product boundary
 
 Argus does not provide or manage Tyk Gateway, Tyk Pump, or the customer's
-Redis. Those are prerequisites the customer already runs. Argus's only
-touchpoint with that infrastructure is **read access to the Postgres
-table Tyk Pump already writes analytics into**. Everything Argus itself
-ships is two containers with no assumption about the customer's network,
-container names, or credentials.
+Redis. Those are prerequisites the customer already runs. Argus has two
+touchpoints with that infrastructure:
+
+1. **Read access** to the Postgres table Tyk Pump writes analytics into
+   (streaming engine, always active).
+2. **Write access** to the Tyk Gateway Admin API (`/tyk/apis/{id}`,
+   `/tyk/reload/group`) — **only when a human operator clicks
+   "Approve & Execute"** on a HITL incident card. This is what applies
+   the rate-limit, IP-block, or disable-API rule. Requires `TYK_GW_URL`
+   and `TYK_GW_SECRET` to be set; if absent, `actions.py` returns a
+   manual instruction string and makes no Tyk call.
+
+Everything Argus itself ships is two containers with no assumption about
+the customer's network, container names, or credentials.
 
 ## Components
 
 | Component | What it is | Talks to |
 |---|---|---|
-| `argus-redis` | Bundled Redis — Argus's own internal pipeline state (`tyk:traffic`, `tyk:candidates`, `tyk:incidents`, rule-trip counters). Never shared with the customer's Tyk Redis. | `argus` only |
-| `argus` | The monitoring pipeline + dashboard (Python) — see `argus/README.md` | `argus-redis`, the customer's Postgres (read-only), an LLM provider API (OpenAI or Anthropic, via `PROVIDER`) |
-| *(customer's own)* Tyk Gateway | Prerequisite, not shipped by Argus | the customer's own Redis |
+| `argus-redis` | Bundled Redis — Argus's own internal pipeline state (`tyk:traffic`, `tyk:candidates`, `tyk:incidents`, `tyk:pending_approvals`, rule-trip counters). Never shared with the customer's Tyk Redis. | `argus` only |
+| `argus` (pipeline) | Streaming engine, rule engine, ML detector, orchestrator — continuously monitors traffic and produces incidents | `argus-redis`, the customer's Postgres (read-only), an LLM provider API (OpenAI or Anthropic, via `PROVIDER`) |
+| `argus` (dashboard) | FastAPI web app on `:8090` — serves the operator UI, HITL approval cards, filter bar | `argus-redis`, the customer's Tyk Admin API (write, on approval only) |
+| `actions.py` | Tyk enforcement module — `rate_limit()`, `block_ip()`, `disable_api()`. Called only by the dashboard's approve endpoint. | Tyk Admin API `PUT /tyk/apis/{id}`, `GET /tyk/reload/group` |
+| *(customer's own)* Tyk Gateway | Prerequisite, not shipped by Argus — enforces rate limits and IP blocks after Argus writes them | the customer's own Redis |
 | *(customer's own)* Tyk Pump | Prerequisite, not shipped by Argus — writes analytics into Postgres | the customer's Redis and Postgres |
 | *(customer's own)* Postgres | Prerequisite — holds the analytics table Argus reads | — |
 
@@ -31,7 +42,7 @@ container names, or credentials.
 flowchart TB
     subgraph customer["customer's existing infrastructure (prerequisite, not shipped by Argus)"]
         direction LR
-        gw["Tyk Gateway"]
+        gw["Tyk Gateway<br/>:8080"]
         tykredis[("Tyk's own Redis")]
         pump["Tyk Pump"]
         pg[("Postgres<br/>analytics table")]
@@ -47,15 +58,30 @@ flowchart TB
         mon --> aredis
     end
 
+    operator(["Operator<br/>(browser :8090)"])
     client(["API clients"]) --> gw
-    mon -->|read-only| pg
-    mon -->|one call per flagged candidate| llm(["LLM provider API<br/>OpenAI or Anthropic, via PROVIDER"])
+    mon -->|"① read-only (always)"| pg
+    mon -->|"② one call per flagged candidate"| llm(["LLM provider API<br/>OpenAI or Anthropic, via PROVIDER"])
+    operator -->|"③ Approve & Execute (HITL)"| mon
+    mon -->|"④ PUT /tyk/apis + reload<br/>(only on operator approval)"| gw
 ```
 
-The only arrow crossing the boundary is Argus reading Postgres. Argus
-never connects to the customer's Tyk Redis, never writes to their
-database, and doesn't need to share a Docker network with their stack —
-just network-level reachability to Postgres.
+Two arrows cross the customer boundary:
+
+① **Postgres read** — always active; the streaming engine tails the
+analytics table every 3 seconds.
+
+④ **Tyk Admin API write** — only triggered when a human operator clicks
+"Approve & Execute" on a HITL incident card. `actions.py` calls
+`PUT /tyk/apis/{api_id}` to apply the rate-limit / IP-block / disable
+rule, then `GET /tyk/reload/group` to hot-reload. If `TYK_GW_URL` or
+`TYK_GW_SECRET` are unset, no Tyk call is made and a manual instruction
+is returned instead.
+
+Argus never connects to the customer's Tyk Redis, never writes to their
+Postgres, and doesn't need to share a Docker network with their stack —
+just network-level reachability to Postgres (read) and the Tyk Admin API
+(write, optional).
 
 ## 2. AI monitoring pipeline
 

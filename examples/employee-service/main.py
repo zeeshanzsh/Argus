@@ -1,8 +1,10 @@
 """Minimal employee directory backend, sitting behind Tyk Gateway.
 
-Tyk proxies:
-  POST /api/v1/employees/employee  -> POST /employees  (create)
-  GET  /api/v1/employees/employee  -> GET  /employees   (list)
+Tyk proxies (no authentication, use_keyless=true):
+  POST   /api/v1/employees        -> POST   /employees          (create)
+  GET    /api/v1/employees        -> GET    /employees          (list all)
+  GET    /api/v1/employees/{id}   -> GET    /employees/{id}     (get by ID)
+  DELETE /api/v1/employees/{id}   -> DELETE /employees/{id}     (delete)
 """
 
 import os
@@ -99,6 +101,38 @@ def list_employees() -> list:
                 "FROM employees ORDER BY id"
             )
             return cur.fetchall()
+    finally:
+        conn.close()
+
+
+@app.get("/employees/{employee_id}", response_model=Employee)
+def get_employee(employee_id: int) -> dict:
+    conn = _connect()
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT id, name, email, department, role, created_at "
+                "FROM employees WHERE id = %s",
+                (employee_id,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Employee {employee_id} not found")
+        return row
+    finally:
+        conn.close()
+
+
+@app.delete("/employees/{employee_id}", status_code=204)
+def delete_employee(employee_id: int) -> None:
+    conn = _connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM employees WHERE id = %s RETURNING id", (employee_id,))
+            deleted = cur.fetchone()
+        conn.commit()
+        if deleted is None:
+            raise HTTPException(status_code=404, detail=f"Employee {employee_id} not found")
     finally:
         conn.close()
 

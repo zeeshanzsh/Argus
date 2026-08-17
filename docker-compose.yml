@@ -60,6 +60,11 @@ services:
       MAX_CANDIDATES_PER_RULE_PER_HOUR: ${MAX_CANDIDATES_PER_RULE_PER_HOUR:-20}
       POLICY_AUTO_DISABLE_AFTER_CAPPED_HOURS: ${POLICY_AUTO_DISABLE_AFTER_CAPPED_HOURS:-3}
 
+      # HITL: severities that require human approval; Tyk admin API for action execution.
+      HITL_SEVERITIES: ${HITL_SEVERITIES:-high,critical}
+      TYK_GW_URL: ${TYK_GW_URL:-}
+      TYK_GW_SECRET: ${TYK_GW_SECRET:-}
+
     depends_on:
       - argus-redis
 

@@ -20,6 +20,8 @@ from redis_streams import (
     CANDIDATES_STREAM,
     INCIDENTS_STREAM,
     INCIDENTS_STREAM_MAXLEN,
+    PENDING_APPROVALS_MAXLEN,
+    PENDING_APPROVALS_STREAM,
     ensure_group,
     get_redis,
 )
@@ -29,6 +31,15 @@ logger = logging.getLogger("argus.orchestrator")
 
 GROUP = "orchestrator"
 CONSUMER = "orchestrator-1"
+
+# Severities that require human approval before being logged as resolved.
+# Incidents at these levels go to tyk:pending_approvals; all others go
+# directly to tyk:incidents as before.
+HITL_SEVERITIES = {
+    s.strip().lower()
+    for s in os.environ.get("HITL_SEVERITIES", "high,critical").split(",")
+    if s.strip()
+}
 
 _APP_DIR = Path(__file__).resolve().parent
 
@@ -143,35 +154,56 @@ async def run() -> None:
                         report = await asyncio.to_thread(
                             run_analyst, fields.get("category", "traffic"), context
                         )
-                        r.xadd(
-                            INCIDENTS_STREAM,
-                            {
-                                "triggered_at": fields.get("triggered_at", ""),
-                                "source": fields.get("source", ""),
-                                "rule": fields.get("rule", ""),
-                                "category": fields.get("category", ""),
-                                "api_id": fields.get("api_id", ""),
-                                "api_name": fields.get("api_name", ""),
-                                "method": fields.get("method", ""),
-                                "path": fields.get("path", ""),
-                                "severity": report.severity,
-                                "title": report.title,
-                                "explanation": report.explanation,
-                                "root_cause": report.root_cause,
-                                "recommended_action": report.recommended_action,
-                            },
-                            maxlen=INCIDENTS_STREAM_MAXLEN,
-                        )
-                        logger.warning(
-                            "INCIDENT [%s/%s] severity=%s api=%s -- %s | root cause: %s | recommended: %s",
-                            fields.get("source"),
-                            fields.get("rule"),
-                            report.severity,
-                            fields.get("api_id"),
-                            report.title,
-                            report.root_cause,
-                            report.recommended_action,
-                        )
+                        incident_fields = {
+                            "triggered_at": fields.get("triggered_at", ""),
+                            "source": fields.get("source", ""),
+                            "rule": fields.get("rule", ""),
+                            "category": fields.get("category", ""),
+                            "api_id": fields.get("api_id", ""),
+                            "api_name": fields.get("api_name", ""),
+                            "method": fields.get("method", ""),
+                            "path": fields.get("path", ""),
+                            "evidence": fields.get("evidence", "{}"),
+                            "severity": report.severity,
+                            "title": report.title,
+                            "explanation": report.explanation,
+                            "root_cause": report.root_cause,
+                            "recommended_action": report.recommended_action,
+                        }
+                        if report.severity in HITL_SEVERITIES:
+                            # Route to pending approvals -- human must act before resolved.
+                            r.xadd(
+                                PENDING_APPROVALS_STREAM,
+                                {**incident_fields, "status": "pending"},
+                                maxlen=PENDING_APPROVALS_MAXLEN,
+                            )
+                            logger.warning(
+                                "PENDING APPROVAL [%s/%s] severity=%s api=%s -- %s"
+                                " | awaiting human decision (approve/reject/ignore)",
+                                fields.get("source"),
+                                fields.get("rule"),
+                                report.severity,
+                                fields.get("api_id"),
+                                report.title,
+                            )
+                        else:
+                            # Low/medium: log directly, no human gate needed.
+                            r.xadd(
+                                INCIDENTS_STREAM,
+                                {**incident_fields, "status": "auto_logged"},
+                                maxlen=INCIDENTS_STREAM_MAXLEN,
+                            )
+                            logger.warning(
+                                "INCIDENT [%s/%s] severity=%s api=%s -- %s"
+                                " | root cause: %s | recommended: %s",
+                                fields.get("source"),
+                                fields.get("rule"),
+                                report.severity,
+                                fields.get("api_id"),
+                                report.title,
+                                report.root_cause,
+                                report.recommended_action,
+                            )
                     except Exception:
                         logger.exception("orchestrator failed to process candidate %s", entry_id)
                     r.xack(CANDIDATES_STREAM, GROUP, entry_id)
