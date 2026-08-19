@@ -20,18 +20,18 @@ surface only genuine anomalies. Documentation choice, not a code change.
 
 ## Is this multi-agent?
 
-**Yes — three real agents, coordinated by a router that is not itself an
+**Yes — four real agents, coordinated by a router that is not itself an
 agent.** Worth being precise rather than inflating the count:
 
 | Component | Agentic (LLM-backed)? |
 |---|---|
 | Rule Engine, ML Detector | No — deterministic thresholds and statistics |
 | Orchestrator | No — plain code: reads a candidate, gathers context, dispatches |
-| Traffic/Latency Agent, Error/Reliability Agent, Security Agent | **Yes** — each is an independent LLM call with its own persona |
+| Traffic/Latency Agent, Error/Reliability Agent, Security Agent, Compliance Agent | **Yes** — each is an independent LLM call with its own persona |
 
 This is the **routing pattern**: the orchestrator classifies nothing
 itself (the category already arrives on the candidate) and hands off to
-exactly *one* matching specialist — never fans out to all three. See
+exactly *one* matching specialist — never fans out to all four. See
 [`ARCHITECTURE.md`](ARCHITECTURE.md) if you want the full infra picture
 around this; the rest of this document stays focused on the AI layer.
 
@@ -148,11 +148,14 @@ a `category`, and an `evidence` dict unique to that rule:
 | `latency_spike` | `rules.py` | `traffic` | `latency_ms`, `baseline_median_ms`, `multiplier` |
 | `latency_zscore` | `ml_detector.py` | `traffic` | `latency_ms`, `baseline_mean_ms`, `baseline_stddev_ms`, `zscore` |
 | `novel_endpoint_combo` | `ml_detector.py` | `traffic` | `method`, `path`, `known_combos_seen` |
+| `no_auth_detected` | `rules.py` | `compliance` | `total_requests_in_window`, `auth_failures_in_window`, `window_seconds`, `note` |
+| `custom:<id>` | `rules.py`, defined via the `/policy` dashboard page | any of the four, admin's choice | `count`, `window_seconds`, `threshold`, `matched_field` |
 
-`category` is what routes the candidate to one of the three agents —
+`category` is what routes the candidate to one of the four agents —
 `security` → Security Agent, `error` → Error/Reliability Agent, `traffic`
-→ Traffic/Latency Agent. The agent never sees this routing decision being
-made; by the time it's invoked, the decision is already final.
+→ Traffic/Latency Agent, `compliance` → Compliance Agent. The agent never
+sees this routing decision being made; by the time it's invoked, the
+decision is already final.
 
 ### Step 2 — the candidate lands on `tyk:candidates`
 
@@ -282,6 +285,31 @@ field in the `context` JSON above. That traceability — not the model's
 general knowledge — is what `root_cause` and `explanation` are grounded
 in, and it's enforced by the prompt instruction to cite specifics or say
 plainly when the evidence doesn't support a definitive cause.
+
+---
+
+## Observability: optional Langfuse tracing
+
+Separate from anything above — this doesn't change what the agent sees or
+does, it just lets you *watch* it. Off by default. Setting
+`LANGFUSE_PUBLIC_KEY` (plus `LANGFUSE_SECRET_KEY`, and `LANGFUSE_BASE_URL`
+if self-hosting) makes `agents/__init__.py` build one
+`langfuse.langchain.CallbackHandler` at import time and attach it to every
+`run_analyst()` call via LangChain's `config={"callbacks": [...]}`.
+
+Each call lands in Langfuse as a trace:
+
+- **Name:** `analyst:<category>` (e.g. `analyst:security`)
+- **Session:** `trigger.api_id` — every call investigating the same API
+  clusters into one Langfuse session, even across separate candidates
+- **Tags:** `category:<category>`, `rule:<rule>` — filterable in the
+  Langfuse UI without opening individual traces
+- **Contents:** the full `SystemMessage` + `HumanMessage(context)` shown in
+  Step 4 above, the raw model response, token usage, latency, and cost
+
+This is purely additive instrumentation on the same single `.invoke()`
+call from Step 4 — no second LLM call, no change to the `IncidentReport`
+that comes back, no interaction with HITL routing (Steps 6–11 below).
 
 ---
 
@@ -493,7 +521,7 @@ parses `action_result` and displays:
 | **Rule** | A named, fixed-threshold check in `rules.py` (or a statistical check in `ml_detector.py`) |
 | **Evidence** | The specific numbers that caused one rule to trip on one occasion — lives inside `trigger.evidence` |
 | **Candidate** | One entry on `tyk:candidates` — a rule/detector's output, not yet reasoned about |
-| **Category** | `traffic` / `error` / `security` — determines which single agent handles the candidate |
+| **Category** | `traffic` / `error` / `security` / `compliance` — determines which single agent handles the candidate |
 | **Context** | The full JSON object the orchestrator assembles and sends as the agent's entire input |
 | **Incident** | The agent's structured output — `title`, `severity`, `explanation`, `root_cause`, `recommended_action` |
 

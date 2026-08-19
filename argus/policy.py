@@ -44,7 +44,7 @@ AUTO_DISABLE_AFTER_CAPPED_HOURS = int(os.environ.get("POLICY_AUTO_DISABLE_AFTER_
 
 ALLOWED_FIELDS = ["path", "method", "response_code", "request_time_ms", "ip_address", "api_id"]
 ALLOWED_OPS = ["equals", "not_equals", "contains", "in", "gte", "lte"]
-ALLOWED_CATEGORIES = ["traffic", "error", "security"]
+ALLOWED_CATEGORIES = ["traffic", "error", "security", "compliance"]
 MAX_ID_LENGTH = 40
 
 _cache: dict = {"rules": None, "loaded_at": 0.0}

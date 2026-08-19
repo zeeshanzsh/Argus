@@ -25,7 +25,7 @@ from redis_streams import (
     ensure_group,
     get_redis,
 )
-from summarize import summarize_errors, summarize_security, summarize_traffic
+from summarize import summarize_compliance, summarize_errors, summarize_security, summarize_traffic
 
 logger = logging.getLogger("argus.orchestrator")
 
@@ -66,6 +66,7 @@ SUMMARIZERS = {
     "traffic": summarize_traffic,
     "error": summarize_errors,
     "security": summarize_security,
+    "compliance": summarize_compliance,
 }
 
 

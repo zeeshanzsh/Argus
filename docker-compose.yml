@@ -2,12 +2,21 @@ services:
 
   argus-redis:
     image: redis:8-alpine
-    container_name: argus-redis
+    container_name: tyk-gw-argus-redis
     restart: unless-stopped
 
     # Internal to Argus only -- pipeline state (tyk:traffic, tyk:candidates,
     # tyk:incidents, rule-trip counters). Never shared with the customer's
     # own Tyk Gateway Redis; no port published to the host by default.
+    #
+    # container_name is deliberately more specific than the "argus-redis"
+    # service/hostname below -- an unrelated project on this machine
+    # (~/claudeProject/TYK-GW) previously targeted a literal container
+    # named "argus-redis" directly via `docker ps`/`docker exec`, writing
+    # fabricated incidents straight into these streams. The service name
+    # stays "argus-redis" so nothing else in this compose file or in
+    # REDIS_HOST defaults needs to change -- only the globally-visible
+    # container name changes.
     volumes:
       - argus_redis_data:/data
 
@@ -64,6 +73,12 @@ services:
       HITL_SEVERITIES: ${HITL_SEVERITIES:-high,critical}
       TYK_GW_URL: ${TYK_GW_URL:-}
       TYK_GW_SECRET: ${TYK_GW_SECRET:-}
+
+      # Optional: trace every analyst LLM call to Langfuse (prompt/response,
+      # tokens, latency, cost). Leave LANGFUSE_PUBLIC_KEY blank to disable.
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-}
 
     depends_on:
       - argus-redis

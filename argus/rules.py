@@ -47,6 +47,12 @@ LATENCY_MULTIPLIER = float(os.environ.get("RULE_LATENCY_MULTIPLIER", "5"))
 LATENCY_MIN_SAMPLES = int(os.environ.get("RULE_LATENCY_MIN_SAMPLES", "10"))
 LATENCY_SAMPLE_SIZE = 200
 
+# Compliance: fire when an API has sustained traffic with zero auth failures.
+# Debounced per-API to at most once per COMPLIANCE_WINDOW seconds so it
+# doesn't spam during a quiet period where everything is legitimately healthy.
+COMPLIANCE_WINDOW = int(os.environ.get("RULE_COMPLIANCE_WINDOW_SECONDS", "300"))
+COMPLIANCE_MIN_SAMPLES = int(os.environ.get("RULE_COMPLIANCE_MIN_SAMPLES", "30"))
+
 
 def _window_count(r, key: str, window_seconds: int, member: str, now: float) -> int:
     r.zadd(key, {member: now})
@@ -146,6 +152,35 @@ def _handle_event(r, fields: dict) -> None:
                 _emit_candidate(
                     r, "latency_spike", "traffic", api_id, api_name, method, path,
                     {"latency_ms": latency, "baseline_median_ms": baseline, "multiplier": LATENCY_MULTIPLIER},
+                )
+
+    # -- compliance: detect APIs with no authentication activity --
+    # Counts all requests (including auth failures) in a longer window. If
+    # the API has accumulated enough traffic but ZERO 401/403 responses, it
+    # may have no authentication configured -- emit one compliance candidate
+    # per COMPLIANCE_WINDOW per API (debounced via a Redis NX key) and let
+    # the compliance analyst check the API's Tyk definition to confirm.
+    if api_id:
+        comp_total = _window_count(
+            r, f"rules:compliance:total:{api_id}", COMPLIANCE_WINDOW, member, now
+        )
+        comp_auth_key = f"rules:compliance:authfail:{api_id}"
+        if response_code in (401, 403):
+            r.zadd(comp_auth_key, {member: now})
+        r.zremrangebyscore(comp_auth_key, "-inf", now - COMPLIANCE_WINDOW)
+        r.expire(comp_auth_key, COMPLIANCE_WINDOW * 2)
+        if comp_total >= COMPLIANCE_MIN_SAMPLES and r.zcard(comp_auth_key) == 0:
+            debounce_key = f"rules:compliance:debounce:{api_id}"
+            if r.set(debounce_key, "1", ex=COMPLIANCE_WINDOW, nx=True):
+                _emit_candidate(
+                    r, "no_auth_detected", "compliance", api_id, api_name, method, path,
+                    {
+                        "total_requests_in_window": comp_total,
+                        "auth_failures_in_window": 0,
+                        "window_seconds": COMPLIANCE_WINDOW,
+                        "note": "Zero authentication failures over sustained traffic — "
+                                "API may have no authentication configured.",
+                    },
                 )
 
     # -- custom rules, defined via the /policy dashboard page -- every

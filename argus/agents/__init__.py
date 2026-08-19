@@ -37,6 +37,17 @@ logger = logging.getLogger("argus.agents")
 PROVIDER = os.environ.get("PROVIDER", "openai").lower()
 LLM_MODEL = os.environ.get("LLM_MODEL")  # optional override; provider-specific default otherwise
 
+# Optional: trace every analyst call to Langfuse (prompt/response, token usage,
+# latency, cost) for observability. Off unless LANGFUSE_PUBLIC_KEY is set --
+# most deployments won't have a Langfuse project, and the client shouldn't
+# warn/retry against unconfigured credentials.
+_LANGFUSE_HANDLER = None
+if os.environ.get("LANGFUSE_PUBLIC_KEY"):
+    from langfuse.langchain import CallbackHandler
+
+    _LANGFUSE_HANDLER = CallbackHandler()
+    logger.info("langfuse tracing enabled for analyst calls")
+
 
 def _build_chat_model():
     if PROVIDER == "openai":
@@ -51,7 +62,10 @@ def _build_chat_model():
 
 
 _chat_model = _build_chat_model()
-logger.info("agents package using provider=%s model=%s", PROVIDER, LLM_MODEL or "(provider default)")
+logger.info(
+    "agents package using provider=%s model=%s",
+    PROVIDER, LLM_MODEL or "(provider default)",
+)
 
 
 class IncidentReport(BaseModel):
@@ -104,10 +118,43 @@ failure bursts (possible credential stuffing / brute force) and per-IP abuse pat
 
 {_SHARED_INSTRUCTIONS}"""
 
+COMPLIANCE_ANALYST_PROMPT = f"""\
+## Role
+You are an API Security Compliance Agent for a Tyk API Gateway deployment. You inspect API traffic patterns \
+and the affected API's own Tyk definition to verify that the API meets the organization's minimum security \
+requirements. You handle candidates flagged because sustained traffic showed zero authentication failures \
+(which may indicate the API has no authentication configured at all).
+
+## Objective
+Determine whether the affected API meets minimum authentication requirements. Generate a compliance finding \
+that highlights violations, risks, and a concrete recommended action.
+
+## Authentication Security Policy
+
+### Rule 1 — Authentication (Mandatory)
+Every API must have authentication enabled.
+
+Accepted authentication methods (ordered by security):
+1. OAuth 2.0 / OpenID Connect — Preferred (severity: low if present and correct)
+2. Mutual TLS (mTLS) — Preferred (severity: low if present and correct)
+3. JWT Bearer Token — Acceptable (severity: low if present and correct)
+4. API Key — Allowed only for internal or legacy APIs (severity: medium if used on a public-facing API)
+5. Basic Authentication — Minimum acceptable for legacy APIs only (severity: high)
+6. No Authentication — FAIL (severity: critical)
+
+Use the api_definition field to determine the actual auth plugin configured in Tyk. \
+If no definition is available, base your assessment on the traffic evidence (zero auth failures over \
+substantial traffic is a strong indicator of missing authentication). \
+If authentication is present and meets the policy, set severity to low. \
+If authentication is missing or sub-standard, set severity appropriately per the table above.
+
+{_SHARED_INSTRUCTIONS}"""
+
 ANALYSTS = {
     "traffic": TRAFFIC_ANALYST_PROMPT,
     "error": ERROR_ANALYST_PROMPT,
     "security": SECURITY_ANALYST_PROMPT,
+    "compliance": COMPLIANCE_ANALYST_PROMPT,
 }
 
 
@@ -115,11 +162,24 @@ def run_analyst(category: str, context: dict) -> IncidentReport:
     system_prompt = ANALYSTS.get(category, TRAFFIC_ANALYST_PROMPT)
     structured_model = _chat_model.with_structured_output(IncidentReport, include_raw=True)
 
+    trigger = context.get("trigger", {})
+    invoke_config = {"run_name": f"analyst:{category}"}
+    if _LANGFUSE_HANDLER is not None:
+        invoke_config["callbacks"] = [_LANGFUSE_HANDLER]
+        # Group every analyst call for the same API into one Langfuse
+        # session, and tag by category/rule so incidents are filterable
+        # in the dashboard without opening each trace.
+        invoke_config["metadata"] = {
+            "langfuse_session_id": trigger.get("api_id") or "unknown-api",
+            "langfuse_tags": [f"category:{category}", f"rule:{trigger.get('rule')}"],
+        }
+
     result = structured_model.invoke(
         [
             SystemMessage(content=system_prompt),
             HumanMessage(content=json.dumps(context, default=str)),
-        ]
+        ],
+        config=invoke_config,
     )
 
     parsed = result["parsed"]

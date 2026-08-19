@@ -29,7 +29,7 @@ the customer's network, container names, or credentials.
 | Component | What it is | Talks to |
 |---|---|---|
 | `argus-redis` | Bundled Redis — Argus's own internal pipeline state (`tyk:traffic`, `tyk:candidates`, `tyk:incidents`, `tyk:pending_approvals`, rule-trip counters). Never shared with the customer's Tyk Redis. | `argus` only |
-| `argus` (pipeline) | Streaming engine, rule engine, ML detector, orchestrator — continuously monitors traffic and produces incidents | `argus-redis`, the customer's Postgres (read-only), an LLM provider API (OpenAI or Anthropic, via `PROVIDER`) |
+| `argus` (pipeline) | Streaming engine, rule engine, ML detector, orchestrator — continuously monitors traffic and produces incidents | `argus-redis`, the customer's Postgres (read-only), an LLM provider API (OpenAI or Anthropic, via `PROVIDER`), optionally Langfuse (LLM call tracing, if `LANGFUSE_PUBLIC_KEY` is set) |
 | `argus` (dashboard) | FastAPI web app on `:8090` — serves the operator UI, HITL approval cards, filter bar | `argus-redis`, the customer's Tyk Admin API (write, on approval only) |
 | `actions.py` | Tyk enforcement module — `rate_limit()`, `block_ip()`, `disable_api()`. Called only by the dashboard's approve endpoint. | Tyk Admin API `PUT /tyk/apis/{id}`, `GET /tyk/reload/group` |
 | *(customer's own)* Tyk Gateway | Prerequisite, not shipped by Argus — enforces rate limits and IP blocks after Argus writes them | the customer's own Redis |
@@ -94,7 +94,10 @@ deployments, the API's own definition if available, system docs) and
 dispatches exactly one LLM call per flagged event to a specialist agent.
 Ordinary traffic never triggers an LLM call. The agents are
 provider-agnostic (LangChain, `PROVIDER` env var selects OpenAI or
-Anthropic).
+Anthropic). Every analyst call can optionally be traced to Langfuse
+(prompt/response, token usage, latency, cost) by setting
+`LANGFUSE_PUBLIC_KEY` — a pure observability side channel, off by default,
+with no effect on incident routing or HITL.
 
 Full pipeline diagram, each stage's role, every tunable threshold, and a
 test recipe: **[`argus/README.md`](../argus/README.md)**.

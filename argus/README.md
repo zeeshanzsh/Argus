@@ -31,7 +31,7 @@ flowchart TB
         dash["[6] Dashboard<br/>dashboard/ :8090"]
     end
 
-    analysts[["[5] LLM Analysts<br/>agents/<br/>traffic / error / security"]]
+    analysts[["[5] LLM Analysts<br/>agents/<br/>traffic / error / security / compliance"]]
     log[("stdout + /app/logs/argus.log")]
 
     pg -->|tails every ~3s, read-only| stream
@@ -75,8 +75,9 @@ path; everything downstream works off the stream.
 ### [2] Rule Engine -- `rules.py`
 
 Reads `tyk:traffic` via consumer group `rules`. Maintains rolling windows
-in Redis (sorted sets, trimmed on read) per API and evaluates four fixed
-threshold rules. Every threshold is an env var:
+in Redis (sorted sets, trimmed on read) per API and evaluates five fixed
+threshold rules, plus any custom rules defined via the `/policy` dashboard
+page. Every threshold is an env var:
 
 | Rule | Env vars | Default |
 |---|---|---|
@@ -84,10 +85,11 @@ threshold rules. Every threshold is an env var:
 | 5xx error rate | `RULE_5XX_RATE_THRESHOLD` / `RULE_5XX_WINDOW_SECONDS` / `RULE_5XX_MIN_SAMPLES` | 20% in 60s, min 5 samples |
 | Per-IP abuse | `RULE_IP_ABUSE_THRESHOLD` / `RULE_IP_ABUSE_WINDOW_SECONDS` | 50 requests in 60s |
 | Latency spike | `RULE_LATENCY_MULTIPLIER` / `RULE_LATENCY_MIN_SAMPLES` | 5x rolling median, min 10 samples |
+| No authentication detected | `RULE_COMPLIANCE_WINDOW_SECONDS` / `RULE_COMPLIANCE_MIN_SAMPLES` | 300s window, min 30 samples, zero 401/403s in that window |
 
 A trip `XADD`s one candidate onto `tyk:candidates` with the rule name,
-category (`security` / `error` / `traffic`), and the evidence (counts,
-rates, thresholds) that tripped it.
+category (`security` / `error` / `traffic` / `compliance`), and the
+evidence (counts, rates, thresholds) that tripped it.
 
 ### [3] ML Detector -- `ml_detector.py`
 
@@ -146,8 +148,9 @@ in `orchestrator.py:run`.
 
 ### [5] LLM Analysts -- `agents/`
 
-Three personas -- **Traffic/Latency**, **Error/Reliability**, **Security**
--- one LLM call each, only when the orchestrator dispatches to them.
+Four personas -- **Traffic/Latency**, **Error/Reliability**, **Security**,
+**Compliance** -- one LLM call each, only when the orchestrator dispatches
+to them.
 Unlike the old always-on specialists this design replaced, they don't
 decide *whether* something is anomalous (the rule engine / ML detector
 already did); their job is to **explain** it and find its **root cause**
@@ -188,6 +191,20 @@ so a call site meant to work identically on both providers can't express
 `PROVIDER=anthropic` for a while and want the cache savings back, that's a
 small provider-specific addition worth making in `_build_chat_model()` at
 that point, not a default carried for a provider you're not using.
+
+**Observability (optional): Langfuse.** Every analyst call can be traced
+to [Langfuse](https://langfuse.com) -- full prompt/response, token usage,
+latency, and cost -- for free-form debugging and prompt iteration outside
+the incident pipeline itself. Off by default; setting `LANGFUSE_PUBLIC_KEY`
+(plus `LANGFUSE_SECRET_KEY`, and `LANGFUSE_BASE_URL` if self-hosting rather
+than using Langfuse Cloud) turns it on with no other code change --
+`agents/__init__.py` builds a `langfuse.langchain.CallbackHandler` once at
+import time and attaches it to each `run_analyst()` invocation. Each call
+becomes a trace named `analyst:<category>`, grouped into a Langfuse
+*session* by `api_id` (so every call investigating the same API clusters
+together) and tagged `category:<category>` / `rule:<rule>` for filtering.
+This is a side channel purely for observability -- it has no effect on
+`IncidentReport`, HITL routing, or anything written to `tyk:incidents`.
 
 ### [6] Dashboard -- `dashboard/`
 
@@ -273,9 +290,15 @@ docker exec argus-redis redis-cli XRANGE tyk:candidates - + COUNT 5
 | `RULE_5XX_RATE_THRESHOLD` / `_WINDOW_SECONDS` / `RULE_5XX_MIN_SAMPLES` | `0.2` / `60` / `5` | 5xx rate rule |
 | `RULE_IP_ABUSE_THRESHOLD` / `_WINDOW_SECONDS` | `50` / `60` | Per-IP abuse rule |
 | `RULE_LATENCY_MULTIPLIER` / `RULE_LATENCY_MIN_SAMPLES` | `5` / `10` | Latency spike rule |
+| `RULE_COMPLIANCE_WINDOW_SECONDS` / `RULE_COMPLIANCE_MIN_SAMPLES` | `300` / `30` | No-authentication-detected rule |
+| `HITL_SEVERITIES` | `high,critical` | Severities routed to `tyk:pending_approvals` for human approval; everything else auto-logs |
+| `TYK_GW_URL` / `TYK_GW_SECRET` | *(unset, HITL execute disabled)* | Tyk Admin API, used by `actions.py` only when an operator clicks Approve |
 | `ML_EWMA_ALPHA` | `0.3` | EWMA smoothing factor |
 | `ML_ZSCORE_THRESHOLD` | `3.0` | Std-deviations from baseline to flag |
 | `ML_MIN_SAMPLES` | `20` | Warm-up before z-score flags fire |
 | `ML_NOVEL_COMBO_BASELINE` | `5` | Known combos before "first-seen" starts flagging |
 | `DASHBOARD_PORT` | `8090` | Port for the read-only status page |
 | `LOG_LEVEL` | `INFO` | Set `DEBUG` to see per-call token/usage metadata |
+| `LANGFUSE_PUBLIC_KEY` | *(unset, feature disabled)* | Optional: enables Langfuse tracing of every analyst LLM call |
+| `LANGFUSE_SECRET_KEY` | required if `LANGFUSE_PUBLIC_KEY` set | |
+| `LANGFUSE_BASE_URL` | Langfuse Cloud | Point at a self-hosted Langfuse instance instead of Langfuse Cloud |

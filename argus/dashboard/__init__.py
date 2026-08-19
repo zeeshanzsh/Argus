@@ -60,7 +60,7 @@ from rules import (
 logger = logging.getLogger("argus.dashboard")
 
 PORT = int(os.environ.get("DASHBOARD_PORT", "8090"))
-RECENT_INCIDENTS_LIMIT = 25
+RECENT_INCIDENTS_LIMIT = 100
 SEVERITY_WINDOW_SAMPLE = 500  # how many recent incidents to scan for the 24h severity breakdown
 TRAFFIC_WINDOW_MINUTES = 60
 TRAFFIC_BUCKET_SECONDS = 120
@@ -174,6 +174,19 @@ def _rule_trip_counts(r) -> list:
 def _recent_incidents(r, limit: int) -> list:
     entries = r.xrevrange(INCIDENTS_STREAM, count=limit)
     return [{"id": entry_id, **fields} for entry_id, fields in entries]
+
+
+def _group_incidents(incidents: list) -> list:
+    """Group incidents by (rule, api_id); newest group first."""
+    from collections import OrderedDict
+    groups: dict[tuple, dict] = OrderedDict()
+    for inc in incidents:   # incidents already newest-first from xrevrange
+        key = (inc.get("rule", ""), inc.get("api_id", ""))
+        if key not in groups:
+            groups[key] = {"representative": inc, "count": 0, "incidents": []}
+        groups[key]["count"] += 1
+        groups[key]["incidents"].append(inc)
+    return list(groups.values())
 
 
 def _pending_approvals(r) -> list:
@@ -512,34 +525,26 @@ def _tyk_enforcement_panel(action_result: str, status: str) -> str:
               </div>"""
 
 
-def _incident_rows(incidents: list) -> str:
-    if not incidents:
-        return (
-            '<div class="empty-state">No incidents yet -- either traffic is quiet, '
-            "or nothing has tripped a rule or statistical detector.</div>"
-        )
-    rows = []
-    for inc in incidents:
-        title    = inc.get("title") or inc.get("explanation") or "Untitled incident"
-        api      = inc.get("api_name") or inc.get("api_id") or "—"
-        rule     = f"{inc.get('source', '')}/{inc.get('rule', '')}".strip("/") or "—"
-        endpoint = f"{inc.get('method', '')} {inc.get('path', '')}".strip() or "—"
-        status   = inc.get("status", "")
-        action_result = inc.get("action_result", "")
+def _incident_row_single(inc: dict) -> str:
+    """Render one incident as a <details> row (existing style)."""
+    title    = inc.get("title") or inc.get("explanation") or "Untitled incident"
+    api      = inc.get("api_name") or inc.get("api_id") or "—"
+    rule     = f"{inc.get('source', '')}/{inc.get('rule', '')}".strip("/") or "—"
+    endpoint = f"{inc.get('method', '')} {inc.get('path', '')}".strip() or "—"
+    status   = inc.get("status", "")
+    action_result = inc.get("action_result", "")
 
-        # Border accent class driven by HITL decision
-        status_class = {
-            "approved":      "row-approved",
-            "rejected":      "row-rejected",
-            "ignored_known": "row-ignored",
-            "pending":       "row-pending",
-            "superseded":    "row-superseded",
-        }.get(status, "")
+    status_class = {
+        "approved":      "row-approved",
+        "rejected":      "row-rejected",
+        "ignored_known": "row-ignored",
+        "pending":       "row-pending",
+        "superseded":    "row-superseded",
+    }.get(status, "")
 
-        # Tyk Enforcement panel — structured breakdown of what was applied in Tyk
-        action_result_field = _tyk_enforcement_panel(action_result, status)
+    action_result_field = _tyk_enforcement_panel(action_result, status)
 
-        rows.append(f"""
+    return f"""
           <details class="incident-row {status_class}"
                    data-severity="{html.escape(inc.get('severity','low'))}"
                    data-rule="{html.escape(inc.get('rule',''))}">
@@ -568,6 +573,52 @@ def _incident_rows(incidents: list) -> str:
                 <p>{html.escape(inc.get("recommended_action") or "—")}</p>
               </div>{action_result_field}
             </div>
+          </details>
+        """
+
+
+def _incident_rows(incidents: list) -> str:
+    if not incidents:
+        return (
+            '<div class="empty-state">No incidents yet -- either traffic is quiet, '
+            "or nothing has tripped a rule or statistical detector.</div>"
+        )
+    groups = _group_incidents(incidents)
+    rows = []
+    for group in groups:
+        rep   = group["representative"]
+        count = group["count"]
+        title    = rep.get("title") or rep.get("explanation") or "Untitled incident"
+        api      = rep.get("api_name") or rep.get("api_id") or "—"
+        rule     = f"{rep.get('source', '')}/{rep.get('rule', '')}".strip("/") or "—"
+        severity = rep.get("severity", "low")
+        rule_key = rep.get("rule", "")
+
+        count_badge = (
+            f'<span class="group-count">&#215;&thinsp;{count}</span>' if count > 1 else ""
+        )
+
+        if count == 1:
+            body = _incident_row_single(rep)
+            group_body = f'<div class="group-body">{body}</div>'
+        else:
+            inner = "".join(_incident_row_single(inc) for inc in group["incidents"])
+            group_body = f'<div class="group-body">{inner}</div>'
+
+        rows.append(f"""
+          <details class="incident-group"
+                   data-severity="{html.escape(severity)}"
+                   data-rule="{html.escape(rule_key)}">
+            <summary>
+              {_severity_pill(severity)}
+              {count_badge}
+              <span class="incident-title">{html.escape(title)}</span>
+              <span class="incident-meta mono">{html.escape(rule)}</span>
+              <span class="incident-meta mono">{html.escape(api)}</span>
+              <span class="incident-when">{html.escape(_relative_time(rep.get("triggered_at", "")))}</span>
+              <span class="chevron" aria-hidden="true">&#9662;</span>
+            </summary>
+            {group_body}
           </details>
         """)
     return "".join(rows)
@@ -856,7 +907,7 @@ const _FILTER_KEY = 'argusFilters';
 let _activeFilters = {{}};
 
 function argusFilterApply() {{
-  const rows  = document.querySelectorAll('#incident-list .incident-row');
+  const rows  = document.querySelectorAll('#incident-list .incident-group');
   const clear = document.getElementById('filter-clear-btn');
   const noRes = document.getElementById('filter-no-results');
   const hasFilter = Object.keys(_activeFilters).length > 0;
@@ -1317,6 +1368,32 @@ _CSS = """
   .filter-clear:hover { border-color: #d03b3b; color: #d03b3b; }
   .filter-empty { font-size: 0.75rem; color: var(--text-muted); }
   .filter-no-results { color: var(--text-muted); font-size: 0.85rem; padding: 1.25rem 0; text-align: center; }
+
+  /* -- incident grouping -- */
+  .incident-group {
+    border: 1px solid var(--border); border-radius: 10px;
+    background: var(--surface); overflow: hidden;
+  }
+  .incident-group > summary {
+    display: flex; align-items: center; gap: 0.75rem;
+    padding: 0.7rem 1rem; cursor: pointer; list-style: none; font-size: 0.82rem;
+  }
+  .incident-group > summary:hover { background: var(--surface-2); box-shadow: inset 3px 0 0 var(--brand); }
+  .incident-group[open] { border-color: var(--brand-dim); }
+  .incident-group > summary::-webkit-details-marker { display: none; }
+  .group-count {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 1.8rem; padding: 0.1rem 0.45rem;
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 999px; font-size: 0.72rem; font-weight: 700;
+    color: var(--text-muted); flex-shrink: 0;
+  }
+  .group-body {
+    display: flex; flex-direction: column; gap: 0.35rem;
+    padding: 0.6rem; background: var(--surface-2);
+    border-top: 1px solid var(--border);
+  }
+  .group-body .incident-row { border-radius: 7px; }
 
   /* -- incident rows: horizontal, click a row to expand full detail -- */
   .incident-list { display: flex; flex-direction: column; gap: 0.5rem; }
